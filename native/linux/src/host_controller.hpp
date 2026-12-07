@@ -2,8 +2,10 @@
 
 #include "config.hpp"
 #include "rpc_server.hpp"
+#include "sni_tray.hpp"
 #include "web_window.hpp"
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
 #include <libnotify/notify.h>
 
@@ -24,17 +26,27 @@ struct MenuEntry {
   std::map<std::string, std::string> onclicks;
   std::string action_group_name;
   GSimpleActionGroup* action_group = nullptr;
+  std::vector<MenuItemModel> items;
 };
 
 struct TrayEntry {
   std::string icon_id;
   std::string menu_id;
+  std::unique_ptr<SniTray> sni;
 };
 
 struct IconEntry {
   std::string path;
   std::vector<uint8_t> png;
-  GdkTexture* texture = nullptr;
+  GdkPixbuf* pixbuf = nullptr;
+};
+
+struct NotificationEntry {
+  std::string id;
+  NotifyNotification* handle = nullptr;
+  gulong closed_handler = 0;
+  bool clicked = false;
+  class HostController* host = nullptr;
 };
 
 class HostController {
@@ -50,7 +62,7 @@ class HostController {
  private:
   void client_disconnected();
   void reset_session();
-  void spawn_beam();
+  void spawn_beam(bool pass_launch_args = false);
   // Called from a glib child-watch source whenever BEAM exits.
   void beam_did_exit();
   // Schedule a delayed respawn via glib main-loop timer.
@@ -76,16 +88,25 @@ class HostController {
 
   WebWindow* require_window(JsonObject* params);
   WebWindow* require_web(JsonObject* params);
+  GtkWindow* active_or_first_window() const;
 
   JsonNode* window_open(JsonObject* params);
   JsonNode* window_close(JsonObject* params);
   JsonNode* menu_create(JsonObject* params);
   JsonNode* menu_update(JsonObject* params);
-  void build_menu_into(GMenu* menu, JsonNode* dom, MenuEntry& entry, const std::string& menu_id);
-  void append_menu_node(GMenu* menu, JsonNode* node, MenuEntry& entry, const std::string& menu_id);
+  void build_menu_into(GMenu* menu, std::vector<MenuItemModel>* items_out, JsonNode* dom,
+                       MenuEntry& entry, const std::string& menu_id);
+  void append_menu_node(GMenu* menu, std::vector<MenuItemModel>* items_out, JsonNode* node,
+                        MenuEntry& entry, const std::string& menu_id);
   JsonNode* tray_create(JsonObject* params);
   JsonNode* icon_create(JsonObject* params);
   JsonNode* notification_show(JsonObject* params);
+  JsonNode* notification_close(JsonObject* params);
+  void erase_notification(const std::string& id);
+
+  void dialog_choose_async(JsonObject* params, bool directories, JsonNode* id_copy,
+                           RpcServer::ReplyFn reply);
+  void dialog_prompt_async(JsonObject* params, JsonNode* id_copy, RpcServer::ReplyFn reply);
 
   void open_external(const std::string& url);
   void handle_permission(const std::string& origin, const std::string& type,
@@ -101,6 +122,7 @@ class HostController {
   std::map<std::string, MenuEntry> menus_;
   std::map<std::string, TrayEntry> trays_;
   std::map<std::string, IconEntry> icons_;
+  std::map<std::string, std::shared_ptr<NotificationEntry>> notifications_;
   std::map<std::string, std::map<std::string, std::string>> permission_policy_;
   GPid beam_pid_ = 0;
   GtkApplication* app_ = nullptr;

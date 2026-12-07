@@ -1,8 +1,13 @@
 #pragma once
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
 #include <json-glib/json-glib.h>
+#ifdef EDW_GTK3
+#include <webkit2/webkit2.h>
+#else
 #include <webkit/webkit.h>
+#endif
 
 #include <functional>
 #include <optional>
@@ -28,6 +33,7 @@ class WebWindow {
 
   const std::string& window_id() const { return window_id_; }
   const std::string& webview_id() const { return webview_id_; }
+  const std::string& menubar_menu_id() const { return menubar_menu_id_; }
   GtkWindow* window() const { return window_; }
   WebKitWebView* webview() const { return webview_; }
   const std::optional<std::string>& last_url() const { return last_url_; }
@@ -48,8 +54,8 @@ class WebWindow {
   void iconize(bool iconize);
   bool shown() const;
   bool active() const;
-  void set_icon(GdkTexture* texture);
-  void set_menubar(GMenuModel* model);
+  void set_icon(GdkPixbuf* pixbuf);
+  void set_menubar(const std::string& menu_id, GMenuModel* model);
 
   void eval_js(const std::string& script,
                std::function<void(JsonNode* /*owned result or null*/)> cb);
@@ -60,9 +66,14 @@ class WebWindow {
 
   std::string window_id_;
   std::string webview_id_;
+  std::string menubar_menu_id_;
   GtkWindow* window_ = nullptr;
   GtkBox* root_ = nullptr;
+#ifdef EDW_GTK3
+  GtkWidget* menubar_ = nullptr;
+#else
   GtkPopoverMenuBar* menubar_ = nullptr;
+#endif
   WebKitWebView* webview_ = nullptr;
   std::optional<std::string> last_url_;
   bool context_menu_enabled_ = false;

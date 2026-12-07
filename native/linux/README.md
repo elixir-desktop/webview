@@ -1,8 +1,30 @@
 # Linux host (WebKitGTK)
 
-C++ + **GTK 4** + **WebKitGTK 6** executable `DesktopWebView`.
+C++ executable `DesktopWebView` supporting both:
 
-## Distro packages (Ubuntu 24.04 / noble)
+- **GTK 3 + WebKit2GTK 4.0 / 4.1** (`EDW_GTK=3`) — targets **Ubuntu 20.04 LTS** (glibc 2.31, matching Steam's Linux support baseline) and Debian Bullseye+.
+- **GTK 4 + WebKitGTK 6** (`EDW_GTK=4`) — targets Ubuntu 24.04+.
+
+By default (`EDW_GTK=AUTO`), CMake prefers GTK 4 + WebKitGTK 6 when installed and falls back to GTK 3 + WebKit2GTK 4.1/4.0.
+
+## Distro packages
+
+### Ubuntu 20.04 LTS baseline (Steam Linux reference, GTK 3 + WebKit2GTK 4.0)
+
+Build:
+
+```text
+build-essential cmake pkg-config
+libgtk-3-dev
+libwebkit2gtk-4.0-dev
+libnotify-dev
+libjson-glib-dev
+```
+
+Runtime (same SONAMEs, bundled by `desktop_deployment` for `:host_first` installers):
+`libgtk-3-0`, `libwebkit2gtk-4.0-37`, `libnotify4`, `libjson-glib-1.0-0`.
+
+### Ubuntu 24.04 / noble (GTK 4 + WebKitGTK 6)
 
 Build:
 
@@ -17,19 +39,21 @@ libjson-glib-dev
 Runtime (same SONAMEs): `libgtk-4-1`, `libwebkitgtk-6.0-4`, `libnotify4`,
 `libjson-glib-1.0-0`.
 
-Baseline verified in CI: GTK **4.14**, WebKitGTK **2.52** (`webkitgtk-6.0`).
-
-Tray: AppIndicator libraries are GTK 3 and are not linked into this GTK 4 process.
-`tray.*` RPC succeeds with an in-memory tray; StatusNotifierItem integration is
-tracked as partial in [status/linux.md](../../docs/status/linux.md).
+Tray: Implemented directly via GDBus (`org.kde.StatusNotifierItem` +
+`com.canonical.dbusmenu`) with `GdkPixbuf` `IconPixmap` support and zero GTK 3
+AppIndicator dependency, so it works uniformly in both GTK 3 and GTK 4 builds and
+degrades gracefully when no session D-Bus is running.
 
 ## Build
 
 ```bash
-# from repo root
+# from repo root (auto-detects GTK4 or GTK3)
 ./scripts/build_linux.sh
 
-# or
+# force GTK 3 / WebKit2GTK 4.0
+EDW_GTK=3 ./scripts/build_linux.sh
+
+# or manually
 cmake -S native/linux -B native/linux/build -DCMAKE_BUILD_TYPE=Release
 cmake --build native/linux/build
 ```
@@ -44,7 +68,7 @@ Release artifact name: `DesktopWebView-linux-x86_64` (see [packaging.md](../../d
 # prints: listening <port>
 ```
 
-Headless CI needs a display (`xvfb-run` or a pre-set `DISPLAY`).
+Headless CI needs a display (`xvfb-run` or a pre-set `DISPLAY`) and `dbus-run-session` for SNI tray tests.
 
 ## HTML file inputs and file-manager drops
 
@@ -66,8 +90,8 @@ interactive display.
 
 | Path | Role |
 |------|------|
-| `CMakeLists.txt` | CMake project |
-| `src/` | Host sources (config, RPC, windows, dispatch) |
+| `CMakeLists.txt` | CMake project (`EDW_GTK=AUTO\|3\|4`) |
+| `src/` | Host sources (config, RPC, windows, SNI tray, dispatch) |
 
 Do not add a native unit-test suite; exercise the binary from Elixir E2E (`mix test.e2e`).
 

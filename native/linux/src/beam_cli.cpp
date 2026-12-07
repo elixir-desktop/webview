@@ -83,15 +83,44 @@ std::string eval_file_expr(const std::string& script_path) {
   return "Code.eval_file(\"" + escaped + "\")";
 }
 
+bool is_host_runtime_env_key(const std::string& key) {
+  static const char* const kStripped[] = {
+      "LD_PRELOAD",
+      "LD_LIBRARY_PATH",
+      "DESKTOP_LD_PRELOAD",
+      "REDIRECTIONS",
+      "GIO_MODULE_DIR",
+      "GDK_PIXBUF_MODULE_FILE",
+      "GTK_IM_MODULE_FILE",
+      "GST_PLUGIN_PATH",
+      "GST_PLUGIN_SYSTEM_PATH",
+      "GST_REGISTRY",
+      "GDK_BACKEND",
+  };
+  for (const char* k : kStripped) {
+    if (key == k) return true;
+  }
+  return false;
+}
+
 int spawn_argv(const std::vector<std::string>& argv, const std::string& wd,
                const std::map<std::string, std::string>& extra_env, const std::string* stdin_data) {
   std::vector<char*> cargv;
   for (auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
   cargv.push_back(nullptr);
 
+  std::map<std::string, std::string> env_map;
+  for (char** e = environ; e && *e; ++e) {
+    std::string entry(*e);
+    auto eq = entry.find('=');
+    if (eq == std::string::npos) continue;
+    std::string key = entry.substr(0, eq);
+    if (!is_host_runtime_env_key(key)) env_map[key] = entry.substr(eq + 1);
+  }
+  for (auto& [k, v] : extra_env) env_map[k] = v;
   std::vector<std::string> env_store;
-  for (char** e = environ; e && *e; ++e) env_store.emplace_back(*e);
-  for (auto& [k, v] : extra_env) env_store.push_back(k + "=" + v);
+  env_store.reserve(env_map.size());
+  for (auto& [k, v] : env_map) env_store.push_back(k + "=" + v);
   std::vector<char*> envp;
   for (auto& s : env_store) envp.push_back(s.data());
   envp.push_back(nullptr);

@@ -68,28 +68,36 @@ MyApp/
 
 ## Linux layout
 
-Default flat layout (also suitable for AppImage / AppDir with the same relative
-paths):
+Default `:host_first` layout (packaged into a self-extracting `.run` via `desktop_deployment`, also suitable for AppImage / AppDir with the same relative paths):
 
 ```
 MyApp/
-  DesktopWebView                  # host binary
-  DesktopWebView.ini              # optional
+  MyApp                           # wrapper script (unsets host LD_*, sets env, preloads libredirector.so)
+  DesktopWebView                  # native host binary ($ORIGIN RUNPATH into beam/lib/<app>-<vsn>/priv)
+  DesktopWebView.ini              # optional (<exe_basename>.ini preferred, then DesktopWebView.ini)
   beam/
     bin/
       my_app
+    lib/<app>-<vsn>/priv/         # bundled GTK 3 / WebKit2GTK + WebKit subprocesses + libredirector.so
     ...
 ```
 
-- Ini discovery: `--edw-config` → `DesktopWebView.ini` beside the executable.
+- Ini discovery: `--edw-config` → `<exe_basename>.ini` beside the executable →
+  `DesktopWebView.ini` beside the executable.
 - Relative paths resolve against the executable’s directory.
+- App ID / WM_CLASS: set `[linux] app_id` or `--edw-app-id=` (defaults to
+  `resolved_instance_id()`), passed to `g_set_prgname()`.
 - Release asset name: `DesktopWebView-linux-x86_64`.
-- Prefer shipping against a documented WebKitGTK/GTK baseline (note distro
-  packages in `native/linux/README.md`).
-  Ubuntu 24.04 baseline: GTK 4.14 + WebKitGTK 2.52 (`libgtk-4-dev`,
-  `libwebkitgtk-6.0-dev`).
-- Tray: StatusNotifierItem when available; current host keeps an in-memory tray
-  for RPC conformance (AppIndicator is GTK 3 and not linked).
+- **Distro compatibility baseline**: **Ubuntu 20.04 LTS** (glibc 2.31, matching
+  Steam's Linux support baseline) using **GTK 3.24 + WebKit2GTK 4.0**
+  (`libgtk-3-dev`, `libwebkit2gtk-4.0-dev`). Newer distros (e.g. Ubuntu 24.04)
+  also build with GTK 4.14 + WebKitGTK 2.52 (`libgtk-4-dev`,
+  `libwebkitgtk-6.0-dev`). Bundled `.run` installers ship GTK 3, WebKit2GTK,
+  WebKit helper processes, and `libredirector.so` so users need no system
+  GTK/WebKit packages.
+- Tray: native GDBus `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`
+  (zero GTK 3 AppIndicator dependency; degrades gracefully when no session D-Bus
+  is running).
 - Microphone / camera: PipeWire/Pulse + portal prompts may appear; hybrid
   permission policy still applies. Flatpak/snap portals need extra packaging
   notes when those formats are supported.

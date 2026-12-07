@@ -3,20 +3,26 @@
 #include "beam_cli.hpp"
 #include "json_util.hpp"
 
+#ifdef EDW_GTK3
+#include <webkit2/webkit2.h>
+#else
 #include <webkit/webkit.h>
+#endif
 
+#include <algorithm>
 #include <cctype>
 #include <clocale>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <csignal>
 #include <fstream>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <algorithm>
+
+extern char** environ;
 
 namespace {
 
@@ -44,6 +50,101 @@ JsonObject* params_obj(JsonNode* params) {
   return jsonutil::as_object(params);
 }
 
+bool is_host_runtime_env_key(const std::string& key) {
+  static const char* const kStripped[] = {
+      "LD_PRELOAD",
+      "LD_LIBRARY_PATH",
+      "DESKTOP_LD_PRELOAD",
+      "REDIRECTIONS",
+      "GIO_MODULE_DIR",
+      "GDK_PIXBUF_MODULE_FILE",
+      "GTK_IM_MODULE_FILE",
+      "GST_PLUGIN_PATH",
+      "GST_PLUGIN_SYSTEM_PATH",
+      "GST_REGISTRY",
+      "GDK_BACKEND",
+  };
+  for (const char* k : kStripped) {
+    if (key == k) return true;
+  }
+  return false;
+}
+
+std::map<std::string, std::string> sanitized_base_env() {
+  std::map<std::string, std::string> env;
+  for (char** e = environ; e && *e; ++e) {
+    std::string entry(*e);
+    auto eq = entry.find('=');
+    if (eq == std::string::npos) continue;
+    std::string key = entry.substr(0, eq);
+    if (!is_host_runtime_env_key(key)) {
+      env[key] = entry.substr(eq + 1);
+    }
+  }
+  return env;
+}
+
+bool attr_truthy(JsonObject* attrs, const char* key) {
+  if (!attrs) return false;
+  auto v = jsonutil::object_get_string(attrs, key);
+  if (!v) return false;
+  std::string lower = *v;
+  for (auto& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  return lower == "true" || lower == key;
+}
+
+GdkPixbuf* pixbuf_from_png_bytes(const std::vector<uint8_t>& png) {
+  if (png.empty()) return nullptr;
+  GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+  if (!loader) return nullptr;
+  GError* err = nullptr;
+  if (!gdk_pixbuf_loader_write(loader, png.data(), png.size(), &err)) {
+    if (err) g_error_free(err);
+    gdk_pixbuf_loader_close(loader, nullptr);
+    g_object_unref(loader);
+    return nullptr;
+  }
+  if (!gdk_pixbuf_loader_close(loader, &err)) {
+    if (err) g_error_free(err);
+    g_object_unref(loader);
+    return nullptr;
+  }
+  GdkPixbuf* pb = gdk_pixbuf_loader_get_pixbuf(loader);
+  if (pb) g_object_ref(pb);
+  g_object_unref(loader);
+  return pb;
+}
+
+void cleanup_notification_entry(NotificationEntry& entry) {
+  if (entry.handle) {
+    if (entry.closed_handler != 0) {
+      g_signal_handler_disconnect(entry.handle, entry.closed_handler);
+      entry.closed_handler = 0;
+    }
+    g_object_unref(entry.handle);
+    entry.handle = nullptr;
+  }
+}
+
+bool looks_like_scheme(const std::string& s) {
+  auto colon = s.find(':');
+  if (colon == std::string::npos || colon == 0) return false;
+  if (colon == 1 && s.size() >= 3 && (s[2] == '\\' || s[2] == '/')) return false;
+  for (size_t i = 0; i < colon; i++) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    bool ok = (i == 0) ? std::isalpha(c) : (std::isalnum(c) || c == '+' || c == '.' || c == '-');
+    if (!ok) return false;
+  }
+  return true;
+}
+
+void notify_object(RpcServer& server, const std::string& method, JsonObject* o) {
+  JsonNode* n = json_node_alloc();
+  json_node_init_object(n, o);
+  json_object_unref(o);
+  server.notify(method, n);
+}
+
 }  // namespace
 
 HostController::HostController(HostConfig config) : config_(std::move(config)) {}
@@ -63,14 +164,25 @@ HostController::~HostController() {
     kill(beam_pid_, SIGTERM);
     beam_pid_ = 0;
   }
-  for (auto& [_, icon] : icons_) {
-    if (icon.texture) g_object_unref(icon.texture);
+  for (auto& [_, note] : notifications_) {
+    if (note) cleanup_notification_entry(*note);
   }
+  notifications_.clear();
+  trays_.clear();
+  for (auto& [_, icon] : icons_) {
+    if (icon.pixbuf) g_object_unref(icon.pixbuf);
+  }
+  icons_.clear();
+  for (auto& [_, e] : menus_) {
+    if (e.menu) g_object_unref(e.menu);
+    if (e.action_group) g_object_unref(e.action_group);
+  }
+  menus_.clear();
   windows_.clear();
 }
 
 bool HostController::start() {
-  notify_init("DesktopWebView");
+  notify_init(config_.resolved_app_id().c_str());
 
   // WebKitGTK sandboxes the network/web process. Paths must be allowlisted
   // BEFORE any subprocess is spawned (creating/loading a WebView). Broad
@@ -129,7 +241,7 @@ bool HostController::start() {
   if (!server_.start(config_.host, config_.port)) return false;
 
   if (config_.beam_enabled && !config_.no_beam) {
-    spawn_beam();
+    spawn_beam(true);
   }
   return true;
 }
@@ -148,6 +260,10 @@ void HostController::client_disconnected() {
 }
 
 void HostController::reset_session() {
+  for (auto& [_, note] : notifications_) {
+    if (note) cleanup_notification_entry(*note);
+  }
+  notifications_.clear();
   trays_.clear();
   windows_.clear();
   webviews_.clear();
@@ -157,7 +273,7 @@ void HostController::reset_session() {
   }
   menus_.clear();
   for (auto& [_, icon] : icons_) {
-    if (icon.texture) g_object_unref(icon.texture);
+    if (icon.pixbuf) g_object_unref(icon.pixbuf);
   }
   icons_.clear();
   permission_policy_.clear();
@@ -169,7 +285,7 @@ std::string HostController::next_id(const std::string& prefix) {
   return prefix + std::to_string(id_counter_);
 }
 
-void HostController::spawn_beam() {
+void HostController::spawn_beam(bool pass_launch_args) {
   auto root = config_.resources_root();
   std::string beam_dir =
       config_.beam_path
@@ -183,7 +299,10 @@ void HostController::spawn_beam() {
       const gchar* name;
       while ((name = g_dir_read_name(dir))) {
         if (name[0] == '.') continue;
-        app_name = name;
+        std::string n = name;
+        if (n.size() >= 4 && (n.substr(n.size() - 4) == ".bat" || n.substr(n.size() - 4) == ".cmd"))
+          continue;
+        app_name = n;
         break;
       }
       g_dir_close(dir);
@@ -203,24 +322,30 @@ void HostController::spawn_beam() {
   std::vector<std::string> argv_store;
   argv_store.push_back(script);
   for (auto& a : config_.beam_args) argv_store.push_back(a);
-  for (auto& a : config_.forwarded_argv) argv_store.push_back(a);
+  if (pass_launch_args) {
+    for (auto& a : config_.forwarded_argv) argv_store.push_back(a);
+  }
   std::vector<char*> argv;
   for (auto& s : argv_store) argv.push_back(s.data());
   argv.push_back(nullptr);
 
-  std::vector<std::string> env_store;
-  for (char** e = environ; e && *e; ++e) env_store.emplace_back(*e);
-  env_store.push_back("EDW_PORT=" + std::to_string(server_.port()));
-  env_store.push_back("EDW_HOST=" + config_.host);
-  for (auto& [k, v] : config_.extra_env) env_store.push_back(k + "=" + v);
-  bool has_rel_dist = false;
-  for (auto& e : env_store) {
-    if (e.rfind("RELEASE_DISTRIBUTION=", 0) == 0) {
-      has_rel_dist = true;
-      break;
+  auto env_map = sanitized_base_env();
+  for (int i = 1; i <= 4; i++) env_map.erase("EDW_ARG_" + std::to_string(i));
+  if (pass_launch_args) {
+    for (size_t i = 0; i < config_.forwarded_argv.size() && i < 4; i++) {
+      env_map["EDW_ARG_" + std::to_string(i + 1)] = config_.forwarded_argv[i];
     }
   }
-  if (!has_rel_dist) env_store.push_back("RELEASE_DISTRIBUTION=none");
+  env_map["EDW_PORT"] = std::to_string(server_.port());
+  env_map["EDW_HOST"] = config_.host;
+  for (auto& [k, v] : config_.extra_env) env_map[k] = v;
+  if (env_map.find("RELEASE_DISTRIBUTION") == env_map.end()) {
+    env_map["RELEASE_DISTRIBUTION"] = "none";
+  }
+
+  std::vector<std::string> env_store;
+  env_store.reserve(env_map.size());
+  for (auto& [k, v] : env_map) env_store.push_back(k + "=" + v);
   std::vector<char*> envp;
   for (auto& s : env_store) envp.push_back(s.data());
   envp.push_back(nullptr);
@@ -236,8 +361,7 @@ void HostController::spawn_beam() {
     beam_pid_ = 0;
     return;
   }
-  // Watch the child; when BEAM exits, decide whether to respawn it (mirrors
-  // the Swift HostController.terminationHandler path).
+  // Watch the child; when BEAM exits, decide whether to respawn it.
   if (beam_watch_id_ != 0) {
     g_source_remove(beam_watch_id_);
     beam_watch_id_ = 0;
@@ -339,7 +463,7 @@ void HostController::maybe_respawn_beam_for_activate() {
     }
   }
   if (beam_pid_ <= 0) {
-    spawn_beam();
+    spawn_beam(false);
   }
 }
 
@@ -400,35 +524,12 @@ void HostController::schedule_beam_respawn() {
         auto* self = static_cast<HostController*>(user_data);
         self->restart_timer_id_ = 0;
         if (self->config_.beam_enabled && !self->config_.no_beam) {
-          self->spawn_beam();
+          self->spawn_beam(false);
         }
         return G_SOURCE_REMOVE;
       },
       this);
 }
-
-namespace {
-
-bool looks_like_scheme(const std::string& s) {
-  auto colon = s.find(':');
-  if (colon == std::string::npos || colon == 0) return false;
-  if (colon == 1 && s.size() >= 3 && (s[2] == '\\' || s[2] == '/')) return false;
-  for (size_t i = 0; i < colon; i++) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    bool ok = (i == 0) ? std::isalpha(c) : (std::isalnum(c) || c == '+' || c == '.' || c == '-');
-    if (!ok) return false;
-  }
-  return true;
-}
-
-void notify_object(RpcServer& server, const std::string& method, JsonObject* o) {
-  JsonNode* n = json_node_alloc();
-  json_node_init_object(n, o);
-  json_object_unref(o);
-  server.notify(method, n);
-}
-
-}  // namespace
 
 void HostController::activate_from_argv(const std::vector<std::string>& argv) {
   maybe_respawn_beam_for_activate();
@@ -459,7 +560,7 @@ void HostController::activate_from_argv(const std::vector<std::string>& argv) {
 }
 
 void HostController::eval_rpc(const std::string& expr,
-                             std::function<void(bool, std::string)> done) {
+                              std::function<void(bool, std::string)> done) {
   if (!initialized_ || !server_.has_client()) {
     done(false, "no initialized Elixir client");
     return;
@@ -513,6 +614,22 @@ void HostController::handle_request(JsonNode* id, const std::string& method, Jso
     return;
   }
 
+  if (method == "dialog.choose_file") {
+    dialog_choose_async(params_obj(params), false, json_node_copy(id), std::move(reply));
+    free_params();
+    return;
+  }
+  if (method == "dialog.choose_directory") {
+    dialog_choose_async(params_obj(params), true, json_node_copy(id), std::move(reply));
+    free_params();
+    return;
+  }
+  if (method == "dialog.prompt") {
+    dialog_prompt_async(params_obj(params), json_node_copy(id), std::move(reply));
+    free_params();
+    return;
+  }
+
   JsonNode* out = nullptr;
   int err_code = 0;
   std::string err_msg;
@@ -561,32 +678,33 @@ WebWindow* HostController::require_web(JsonObject* params) {
   throw HostError{-32002, "unknown webview"};
 }
 
+GtkWindow* HostController::active_or_first_window() const {
+  for (const auto& [_, w] : windows_) {
+    if (w && w->active()) return w->window();
+  }
+  for (const auto& [_, w] : windows_) {
+    if (w) return w->window();
+  }
+  return nullptr;
+}
+
 void HostController::wire_window(WebWindow* w) {
   w->set_handlers(
       [this](const std::string& window_id) {
         JsonObject* o = jsonutil::object_new();
         json_object_set_string_member(o, "window_id", window_id.c_str());
-        JsonNode* n = json_node_alloc();
-        json_node_init_object(n, o);
-        json_object_unref(o);
-        server_.notify("event.window.close_requested", n);
+        notify_object(server_, "event.window.close_requested", o);
       },
       [this](const std::string& window_id, bool focused) {
         JsonObject* o = jsonutil::object_new();
         json_object_set_string_member(o, "window_id", window_id.c_str());
-        JsonNode* n = json_node_alloc();
-        json_node_init_object(n, o);
-        json_object_unref(o);
-        server_.notify(focused ? "event.window.focus" : "event.window.blur", n);
+        notify_object(server_, focused ? "event.window.focus" : "event.window.blur", o);
       },
       [this](const std::string& webview_id, const std::string& url) {
         JsonObject* o = jsonutil::object_new();
         json_object_set_string_member(o, "webview_id", webview_id.c_str());
         json_object_set_string_member(o, "url", url.c_str());
-        JsonNode* n = json_node_alloc();
-        json_node_init_object(n, o);
-        json_object_unref(o);
-        server_.notify("event.webview.new_window", n);
+        notify_object(server_, "event.webview.new_window", o);
         open_external(url);
       },
       [this](const std::string& webview_id, const std::string& url, bool error,
@@ -595,16 +713,10 @@ void HostController::wire_window(WebWindow* w) {
         json_object_set_string_member(o, "webview_id", webview_id.c_str());
         if (error) {
           json_object_set_string_member(o, "message", message.c_str());
-          JsonNode* n = json_node_alloc();
-          json_node_init_object(n, o);
-          json_object_unref(o);
-          server_.notify("event.webview.error", n);
+          notify_object(server_, "event.webview.error", o);
         } else {
           json_object_set_string_member(o, "url", url.c_str());
-          JsonNode* n = json_node_alloc();
-          json_node_init_object(n, o);
-          json_object_unref(o);
-          server_.notify("event.webview.finished", n);
+          notify_object(server_, "event.webview.finished", o);
         }
       },
       [this](const std::string& origin, const std::string& type, const std::string& webview_id,
@@ -614,6 +726,26 @@ void HostController::wire_window(WebWindow* w) {
 }
 
 void HostController::open_external(const std::string& url) {
+  gchar* xdg_open = g_find_program_in_path("xdg-open");
+  if (xdg_open) {
+    auto env_map = sanitized_base_env();
+    std::vector<std::string> env_store;
+    env_store.reserve(env_map.size());
+    for (auto& [k, v] : env_map) env_store.push_back(k + "=" + v);
+    std::vector<char*> envp;
+    for (auto& s : env_store) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    char* argv[] = {xdg_open, const_cast<char*>(url.c_str()), nullptr};
+    GError* err = nullptr;
+    if (!g_spawn_async(nullptr, argv, envp.data(), G_SPAWN_DEFAULT, nullptr, nullptr, nullptr,
+                       &err)) {
+      if (err) g_error_free(err);
+      g_app_info_launch_default_for_uri(url.c_str(), nullptr, nullptr);
+    }
+    g_free(xdg_open);
+    return;
+  }
   g_app_info_launch_default_for_uri(url.c_str(), nullptr, nullptr);
 }
 
@@ -651,7 +783,7 @@ void HostController::handle_permission(const std::string& origin, const std::str
     } else if (decision == "deny") {
       webkit_permission_request_deny(request);
     } else {
-      // ask → leave to engine; allow triggers OS/portal prompts when applicable
+      // ask -> allow triggers OS/portal prompts when applicable
       webkit_permission_request_allow(request);
     }
     g_object_unref(request);
@@ -669,6 +801,10 @@ JsonNode* HostController::window_open(JsonObject* params) {
   if (auto mw = jsonutil::object_get_int(params, "min_width")) {
     auto mh = jsonutil::object_get_int(params, "min_height").value_or(0);
     win->set_min_size(static_cast<int>(*mw), static_cast<int>(mh));
+  }
+  if (auto icon_id = jsonutil::object_get_string(params, "icon_id")) {
+    auto it = icons_.find(*icon_id);
+    if (it != icons_.end()) win->set_icon(it->second.pixbuf);
   }
   win->show();
   webviews_[webview_id] = window_id;
@@ -696,13 +832,19 @@ JsonNode* HostController::window_close(JsonObject* params) {
   return jsonutil::bool_node(true);
 }
 
-void HostController::append_menu_node(GMenu* menu, JsonNode* node, MenuEntry& entry,
+void HostController::append_menu_node(GMenu* menu, std::vector<MenuItemModel>* items_out,
+                                      JsonNode* node, MenuEntry& entry,
                                       const std::string& menu_id) {
   JsonObject* obj = jsonutil::as_object(node);
   if (!obj) return;
   auto tag = jsonutil::object_get_string(obj, "tag").value_or("");
   if (tag == "hr") {
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(g_menu_new()));
+    if (items_out) {
+      MenuItemModel sep;
+      sep.separator = true;
+      items_out->push_back(std::move(sep));
+    }
     return;
   }
   JsonObject* attrs = nullptr;
@@ -723,14 +865,19 @@ void HostController::append_menu_node(GMenu* menu, JsonNode* node, MenuEntry& en
         attrs ? jsonutil::object_get_string(attrs, "label").value_or(label_from_children())
               : label_from_children();
     GMenu* sub = g_menu_new();
+    MenuItemModel sub_model;
+    sub_model.label = label;
+    sub_model.enabled = !attr_truthy(attrs, "disabled");
     if (auto* kids = jsonutil::as_array(jsonutil::object_get(obj, "children"))) {
       guint n = json_array_get_length(kids);
       for (guint i = 0; i < n; i++) {
-        append_menu_node(sub, json_array_get_element(kids, i), entry, menu_id);
+        append_menu_node(sub, items_out ? &sub_model.children : nullptr,
+                         json_array_get_element(kids, i), entry, menu_id);
       }
     }
     g_menu_append_submenu(menu, label.c_str(), G_MENU_MODEL(sub));
     g_object_unref(sub);
+    if (items_out) items_out->push_back(std::move(sub_model));
     return;
   }
 
@@ -738,26 +885,30 @@ void HostController::append_menu_node(GMenu* menu, JsonNode* node, MenuEntry& en
     std::string label = label_from_children();
     std::string onclick =
         attrs ? jsonutil::object_get_string(attrs, "onclick").value_or("") : "";
+    bool enabled = !attr_truthy(attrs, "disabled");
+    bool checked = attr_truthy(attrs, "checked");
+    std::string type = attrs ? jsonutil::object_get_string(attrs, "type").value_or("") : "";
+    std::string toggle_type;
+    if (type == "checkbox") toggle_type = "checkmark";
+    else if (type == "radio") toggle_type = "radio";
+
     std::string action = "item" + std::to_string(entry.onclicks.size() + 1);
     std::string detailed = entry.action_group_name + "." + action;
     entry.onclicks[action] = onclick;
     auto* simple = g_simple_action_new(action.c_str(), nullptr);
+    g_simple_action_set_enabled(simple, enabled ? TRUE : FALSE);
     g_signal_connect(
         simple, "activate",
         G_CALLBACK(+[](GSimpleAction* act, GVariant*, gpointer user) {
           auto* self = static_cast<HostController*>(user);
           const gchar* name = g_action_get_name(G_ACTION(act));
-          // Find menu entry containing this action — scan menus
           for (auto& [mid, ment] : self->menus_) {
             auto it = ment.onclicks.find(name);
             if (it == ment.onclicks.end()) continue;
             JsonObject* o = jsonutil::object_new();
             json_object_set_string_member(o, "menu_id", mid.c_str());
             json_object_set_string_member(o, "onclick", it->second.c_str());
-            JsonNode* n = json_node_alloc();
-            json_node_init_object(n, o);
-            json_object_unref(o);
-            self->server_.notify("event.menu.click", n);
+            notify_object(self->server_, "event.menu.click", o);
             break;
           }
         }),
@@ -765,11 +916,21 @@ void HostController::append_menu_node(GMenu* menu, JsonNode* node, MenuEntry& en
     g_action_map_add_action(G_ACTION_MAP(entry.action_group), G_ACTION(simple));
     g_object_unref(simple);
     g_menu_append(menu, label.c_str(), detailed.c_str());
+
+    if (items_out) {
+      MenuItemModel item_model;
+      item_model.label = label;
+      item_model.onclick = onclick;
+      item_model.enabled = enabled;
+      item_model.checked = checked;
+      item_model.toggle_type = toggle_type;
+      items_out->push_back(std::move(item_model));
+    }
   }
 }
 
-void HostController::build_menu_into(GMenu* menu, JsonNode* dom, MenuEntry& entry,
-                                     const std::string& menu_id) {
+void HostController::build_menu_into(GMenu* menu, std::vector<MenuItemModel>* items_out,
+                                     JsonNode* dom, MenuEntry& entry, const std::string& menu_id) {
   if (!dom) return;
   JsonObject* root = jsonutil::as_object(dom);
   JsonArray* children = nullptr;
@@ -783,7 +944,7 @@ void HostController::build_menu_into(GMenu* menu, JsonNode* dom, MenuEntry& entr
   if (!children) return;
   guint n = json_array_get_length(children);
   for (guint i = 0; i < n; i++) {
-    append_menu_node(menu, json_array_get_element(children, i), entry, menu_id);
+    append_menu_node(menu, items_out, json_array_get_element(children, i), entry, menu_id);
   }
 }
 
@@ -793,8 +954,7 @@ JsonNode* HostController::menu_create(JsonObject* params) {
   entry.menu = g_menu_new();
   entry.action_group_name = "edw" + id;
   entry.action_group = g_simple_action_group_new();
-  build_menu_into(entry.menu, jsonutil::object_get(params, "dom"), entry, id);
-  // Insert action group on default display / app — attach to each window when set
+  build_menu_into(entry.menu, &entry.items, jsonutil::object_get(params, "dom"), entry, id);
   menus_[id] = std::move(entry);
 
   JsonObject* o = jsonutil::object_new();
@@ -815,8 +975,24 @@ JsonNode* HostController::menu_update(JsonObject* params) {
   it->second.menu = g_menu_new();
   it->second.action_group = g_simple_action_group_new();
   it->second.onclicks.clear();
+  it->second.items.clear();
   it->second.action_group_name = "edw" + *id;
-  build_menu_into(it->second.menu, jsonutil::object_get(params, "dom"), it->second, *id);
+  build_menu_into(it->second.menu, &it->second.items, jsonutil::object_get(params, "dom"),
+                  it->second, *id);
+
+  for (auto& [_, w] : windows_) {
+    if (w && w->menubar_menu_id() == *id) {
+      gtk_widget_insert_action_group(GTK_WIDGET(w->window()),
+                                     it->second.action_group_name.c_str(),
+                                     G_ACTION_GROUP(it->second.action_group));
+      w->set_menubar(*id, G_MENU_MODEL(it->second.menu));
+    }
+  }
+  for (auto& [_, t] : trays_) {
+    if (t.menu_id == *id && t.sni) {
+      t.sni->set_menu(*id, it->second.items);
+    }
+  }
   return jsonutil::bool_node(true);
 }
 
@@ -825,9 +1001,29 @@ JsonNode* HostController::tray_create(JsonObject* params) {
   TrayEntry t;
   t.icon_id = jsonutil::object_get_string(params, "icon_id").value_or("");
   t.menu_id = jsonutil::object_get_string(params, "menu_id").value_or("");
+  t.sni = std::make_unique<SniTray>(
+      id, config_.resolved_app_id(),
+      [this](const std::string& tray_id) {
+        JsonObject* o = jsonutil::object_new();
+        json_object_set_string_member(o, "tray_id", tray_id.c_str());
+        notify_object(server_, "event.tray.click", o);
+      },
+      [this](const std::string& menu_id, const std::string& onclick) {
+        JsonObject* o = jsonutil::object_new();
+        json_object_set_string_member(o, "menu_id", menu_id.c_str());
+        json_object_set_string_member(o, "onclick", onclick.c_str());
+        notify_object(server_, "event.menu.click", o);
+      });
+  if (!t.icon_id.empty()) {
+    auto iit = icons_.find(t.icon_id);
+    if (iit != icons_.end()) t.sni->set_icon(iit->second.pixbuf);
+  }
+  if (!t.menu_id.empty()) {
+    auto mit = menus_.find(t.menu_id);
+    if (mit != menus_.end()) t.sni->set_menu(t.menu_id, mit->second.items);
+  }
   trays_[id] = std::move(t);
-  // StatusNotifierItem / AppIndicator is GTK3-linked; keep in-memory tray for protocol
-  // conformance and document fallback in README.
+
   JsonObject* o = jsonutil::object_new();
   json_object_set_string_member(o, "tray_id", id.c_str());
   JsonNode* n = json_node_alloc();
@@ -842,23 +1038,14 @@ JsonNode* HostController::icon_create(JsonObject* params) {
   if (auto path = jsonutil::object_get_string(params, "path")) {
     icon.path = *path;
     GError* err = nullptr;
-    icon.texture = gdk_texture_new_from_filename(path->c_str(), &err);
+    icon.pixbuf = gdk_pixbuf_new_from_file(path->c_str(), &err);
     if (err) {
       g_error_free(err);
-      icon.texture = nullptr;
+      icon.pixbuf = nullptr;
     }
   } else if (auto b64 = jsonutil::object_get_string(params, "png_base64")) {
     icon.png = base64_decode(*b64);
-    if (!icon.png.empty()) {
-      GBytes* bytes = g_bytes_new(icon.png.data(), icon.png.size());
-      GError* err = nullptr;
-      icon.texture = gdk_texture_new_from_bytes(bytes, &err);
-      g_bytes_unref(bytes);
-      if (err) {
-        g_error_free(err);
-        icon.texture = nullptr;
-      }
-    }
+    icon.pixbuf = pixbuf_from_png_bytes(icon.png);
   }
   icons_[id] = std::move(icon);
   JsonObject* o = jsonutil::object_new();
@@ -869,24 +1056,404 @@ JsonNode* HostController::icon_create(JsonObject* params) {
   return n;
 }
 
+void HostController::erase_notification(const std::string& id) {
+  auto it = notifications_.find(id);
+  if (it == notifications_.end()) return;
+  if (it->second) cleanup_notification_entry(*it->second);
+  notifications_.erase(it);
+}
+
 JsonNode* HostController::notification_show(JsonObject* params) {
   auto id = jsonutil::object_get_string(params, "id").value_or(next_id("n"));
   auto title = jsonutil::object_get_string(params, "title").value_or("");
   auto message = jsonutil::object_get_string(params, "message").value_or("");
-  NotifyNotification* n =
-      notify_notification_new(title.c_str(), message.c_str(), nullptr);
+  auto timeout = jsonutil::object_get_int(params, "timeout");
+
+  erase_notification(id);
+
+  auto entry = std::make_shared<NotificationEntry>();
+  entry->id = id;
+  entry->host = this;
+  entry->handle = notify_notification_new(title.c_str(), message.c_str(), nullptr);
+  if (timeout) {
+    gint ms = (*timeout < 0) ? NOTIFY_EXPIRES_DEFAULT
+                             : (*timeout == 0 ? NOTIFY_EXPIRES_NEVER
+                                              : static_cast<gint>(*timeout));
+    notify_notification_set_timeout(entry->handle, ms);
+  }
+
+  auto* click_weak = new std::weak_ptr<NotificationEntry>(entry);
+  notify_notification_add_action(
+      entry->handle, "default", "Open",
+      +[](NotifyNotification*, char*, gpointer user_data) {
+        auto* wp = static_cast<std::weak_ptr<NotificationEntry>*>(user_data);
+        if (auto sp = wp->lock()) {
+          sp->clicked = true;
+          JsonObject* o = jsonutil::object_new();
+          json_object_set_string_member(o, "notification_id", sp->id.c_str());
+          notify_object(sp->host->server_, "event.notification.click", o);
+        }
+      },
+      click_weak,
+      +[](gpointer user_data) {
+        delete static_cast<std::weak_ptr<NotificationEntry>*>(user_data);
+      });
+
+  auto* closed_weak = new std::weak_ptr<NotificationEntry>(entry);
+  entry->closed_handler = g_signal_connect_data(
+      entry->handle, "closed",
+      G_CALLBACK(+[](NotifyNotification*, gpointer user_data) {
+        auto* wp = static_cast<std::weak_ptr<NotificationEntry>*>(user_data);
+        if (auto sp = wp->lock()) {
+          HostController* host = sp->host;
+          std::string nid = sp->id;
+          bool was_clicked = sp->clicked;
+          if (!was_clicked) {
+            JsonObject* o = jsonutil::object_new();
+            json_object_set_string_member(o, "notification_id", nid.c_str());
+            notify_object(host->server_, "event.notification.dismiss", o);
+          }
+          host->erase_notification(nid);
+        }
+      }),
+      closed_weak,
+      +[](gpointer user_data, GClosure*) {
+        delete static_cast<std::weak_ptr<NotificationEntry>*>(user_data);
+      },
+      static_cast<GConnectFlags>(0));
+
   GError* err = nullptr;
-  if (!notify_notification_show(n, &err)) {
+  if (!notify_notification_show(entry->handle, &err)) {
     fprintf(stderr, "notification: %s: %s\n", title.c_str(), message.c_str());
     if (err) g_error_free(err);
+    erase_notification(id);
+  } else {
+    notifications_[id] = entry;
   }
-  g_object_unref(n);
+
   JsonObject* o = jsonutil::object_new();
   json_object_set_string_member(o, "notification_id", id.c_str());
   JsonNode* node = json_node_alloc();
   json_node_init_object(node, o);
   json_object_unref(o);
   return node;
+}
+
+JsonNode* HostController::notification_close(JsonObject* params) {
+  if (auto id = jsonutil::object_get_string(params, "notification_id")) {
+    auto it = notifications_.find(*id);
+    if (it != notifications_.end() && it->second && it->second->handle) {
+      if (it->second->closed_handler != 0) {
+        g_signal_handler_disconnect(it->second->handle, it->second->closed_handler);
+        it->second->closed_handler = 0;
+      }
+      GError* err = nullptr;
+      notify_notification_close(it->second->handle, &err);
+      if (err) g_error_free(err);
+    }
+    erase_notification(*id);
+  }
+  return jsonutil::bool_node(true);
+}
+
+void HostController::dialog_choose_async(JsonObject* params, bool directories, JsonNode* id_copy,
+                                         RpcServer::ReplyFn reply) {
+  auto title = jsonutil::object_get_string(params, "title")
+                   .value_or(directories ? "Select Folder" : "Select File");
+  auto default_path = jsonutil::object_get_string(params, "default_path");
+  GtkWindow* parent = active_or_first_window();
+
+#ifdef EDW_GTK3
+  GtkWidget* dlg = gtk_file_chooser_dialog_new(
+      title.c_str(), parent,
+      directories ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
+      "_Cancel", GTK_RESPONSE_CANCEL, directories ? "_Select" : "_Open", GTK_RESPONSE_ACCEPT,
+      nullptr);
+  if (default_path && !default_path->empty()) {
+    if (g_file_test(default_path->c_str(), G_FILE_TEST_IS_DIR)) {
+      gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), default_path->c_str());
+    } else if (!directories && g_file_test(default_path->c_str(), G_FILE_TEST_EXISTS)) {
+      gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(dlg), default_path->c_str());
+    } else {
+      gchar* dir = g_path_get_dirname(default_path->c_str());
+      if (dir && g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), dir);
+      }
+      g_free(dir);
+    }
+  }
+  struct Ctx {
+    JsonNode* id;
+    RpcServer::ReplyFn reply;
+    bool replied = false;
+  };
+  auto* ctx = new Ctx{id_copy, std::move(reply)};
+  g_signal_connect(
+      dlg, "response",
+      G_CALLBACK(+[](GtkDialog* d, gint response_id, gpointer user_data) {
+        auto* ctx = static_cast<Ctx*>(user_data);
+        if (ctx->replied) return;
+        ctx->replied = true;
+        JsonNode* res = nullptr;
+        if (response_id == GTK_RESPONSE_ACCEPT) {
+          gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));
+          if (path) {
+            JsonObject* o = jsonutil::object_new();
+            json_object_set_string_member(o, "path", path);
+            res = json_node_alloc();
+            json_node_init_object(res, o);
+            json_object_unref(o);
+            g_free(path);
+          }
+        }
+        ctx->reply(jsonutil::rpc_ok(ctx->id, res));
+        json_node_free(ctx->id);
+        gtk_widget_destroy(GTK_WIDGET(d));
+        delete ctx;
+      }),
+      ctx);
+  gtk_widget_show_all(dlg);
+#elif GTK_CHECK_VERSION(4, 10, 0)
+  GtkFileDialog* dlg = gtk_file_dialog_new();
+  gtk_file_dialog_set_title(dlg, title.c_str());
+  if (default_path && !default_path->empty()) {
+    GFile* folder = g_file_new_for_path(default_path->c_str());
+    gtk_file_dialog_set_initial_folder(dlg, folder);
+    g_object_unref(folder);
+  }
+  struct Ctx {
+    JsonNode* id;
+    RpcServer::ReplyFn reply;
+    bool directories;
+  };
+  auto* ctx = new Ctx{id_copy, std::move(reply), directories};
+  auto finish_cb = +[](GObject* source, GAsyncResult* res, gpointer user_data) {
+    auto* ctx = static_cast<Ctx*>(user_data);
+    GError* err = nullptr;
+    GFile* file = ctx->directories
+                      ? gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source), res, &err)
+                      : gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), res, &err);
+    if (err) g_error_free(err);
+    JsonNode* out = nullptr;
+    if (file) {
+      gchar* path = g_file_get_path(file);
+      if (path) {
+        JsonObject* o = jsonutil::object_new();
+        json_object_set_string_member(o, "path", path);
+        out = json_node_alloc();
+        json_node_init_object(out, o);
+        json_object_unref(o);
+        g_free(path);
+      }
+      g_object_unref(file);
+    }
+    ctx->reply(jsonutil::rpc_ok(ctx->id, out));
+    json_node_free(ctx->id);
+    g_object_unref(source);
+    delete ctx;
+  };
+  if (directories) {
+    gtk_file_dialog_select_folder(dlg, parent, nullptr, finish_cb, ctx);
+  } else {
+    gtk_file_dialog_open(dlg, parent, nullptr, finish_cb, ctx);
+  }
+#else
+  GtkFileChooserNative* dlg = gtk_file_chooser_native_new(
+      title.c_str(), parent,
+      directories ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN,
+      directories ? "_Select" : "_Open", "_Cancel");
+  if (default_path && !default_path->empty()) {
+    GFile* folder = g_file_new_for_path(default_path->c_str());
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), folder, nullptr);
+    g_object_unref(folder);
+  }
+  struct Ctx {
+    JsonNode* id;
+    RpcServer::ReplyFn reply;
+  };
+  auto* ctx = new Ctx{id_copy, std::move(reply)};
+  g_signal_connect(
+      dlg, "response",
+      G_CALLBACK(+[](GtkNativeDialog* d, gint response_id, gpointer user_data) {
+        auto* ctx = static_cast<Ctx*>(user_data);
+        JsonNode* res = nullptr;
+        if (response_id == GTK_RESPONSE_ACCEPT) {
+          GFile* file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(d));
+          if (file) {
+            gchar* path = g_file_get_path(file);
+            if (path) {
+              JsonObject* o = jsonutil::object_new();
+              json_object_set_string_member(o, "path", path);
+              res = json_node_alloc();
+              json_node_init_object(res, o);
+              json_object_unref(o);
+              g_free(path);
+            }
+            g_object_unref(file);
+          }
+        }
+        ctx->reply(jsonutil::rpc_ok(ctx->id, res));
+        json_node_free(ctx->id);
+        g_object_unref(d);
+        delete ctx;
+      }),
+      ctx);
+  gtk_native_dialog_show(GTK_NATIVE_DIALOG(dlg));
+#endif
+}
+
+void HostController::dialog_prompt_async(JsonObject* params, JsonNode* id_copy,
+                                         RpcServer::ReplyFn reply) {
+  auto title = jsonutil::object_get_string(params, "title").value_or("Prompt");
+  auto message = jsonutil::object_get_string(params, "message").value_or("");
+  auto default_val = jsonutil::object_get_string(params, "default_value").value_or("");
+  GtkWindow* parent = active_or_first_window();
+
+#ifdef EDW_GTK3
+  GtkWidget* dlg = gtk_dialog_new_with_buttons(title.c_str(), parent, GTK_DIALOG_MODAL, "_Cancel",
+                                               GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK,
+                                               nullptr);
+  gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), 380, 140);
+
+  GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+  gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+  GtkWidget* label = gtk_label_new(message.c_str());
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+  GtkWidget* entry = gtk_entry_new();
+  gtk_entry_set_text(GTK_ENTRY(entry), default_val.c_str());
+  gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+  gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 0);
+  gtk_container_add(GTK_CONTAINER(area), box);
+
+  struct Ctx {
+    JsonNode* id;
+    RpcServer::ReplyFn reply;
+    GtkEntry* entry;
+    bool replied = false;
+  };
+  auto* ctx = new Ctx{id_copy, std::move(reply), GTK_ENTRY(entry)};
+  g_signal_connect(
+      dlg, "response",
+      G_CALLBACK(+[](GtkDialog* d, gint response_id, gpointer user_data) {
+        auto* ctx = static_cast<Ctx*>(user_data);
+        if (ctx->replied) return;
+        ctx->replied = true;
+        JsonNode* res = nullptr;
+        if (response_id == GTK_RESPONSE_OK) {
+          const gchar* text = gtk_entry_get_text(ctx->entry);
+          JsonObject* o = jsonutil::object_new();
+          json_object_set_string_member(o, "value", text ? text : "");
+          res = json_node_alloc();
+          json_node_init_object(res, o);
+          json_object_unref(o);
+        }
+        ctx->reply(jsonutil::rpc_ok(ctx->id, res));
+        json_node_free(ctx->id);
+        gtk_widget_destroy(GTK_WIDGET(d));
+        delete ctx;
+      }),
+      ctx);
+  gtk_widget_show_all(dlg);
+#else
+  GtkWindow* dlg = GTK_WINDOW(gtk_window_new());
+  gtk_window_set_title(dlg, title.c_str());
+  gtk_window_set_modal(dlg, TRUE);
+  gtk_window_set_default_size(dlg, 380, 140);
+  if (parent) gtk_window_set_transient_for(dlg, parent);
+
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+  gtk_widget_set_margin_top(box, 16);
+  gtk_widget_set_margin_bottom(box, 16);
+
+  GtkWidget* label = gtk_label_new(message.c_str());
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+
+  GtkWidget* entry = gtk_entry_new();
+  gtk_entry_buffer_set_text(gtk_entry_get_buffer(GTK_ENTRY(entry)), default_val.c_str(), -1);
+
+  GtkWidget* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+  GtkWidget* cancel_btn = gtk_button_new_with_label("Cancel");
+  GtkWidget* ok_btn = gtk_button_new_with_label("OK");
+  gtk_box_append(GTK_BOX(buttons), cancel_btn);
+  gtk_box_append(GTK_BOX(buttons), ok_btn);
+
+  gtk_box_append(GTK_BOX(box), label);
+  gtk_box_append(GTK_BOX(box), entry);
+  gtk_box_append(GTK_BOX(box), buttons);
+  gtk_window_set_child(dlg, box);
+  gtk_window_set_default_widget(dlg, ok_btn);
+
+  struct Ctx {
+    GtkWindow* dlg;
+    GtkEntry* entry;
+    JsonNode* id;
+    RpcServer::ReplyFn reply;
+    bool replied = false;
+
+    void finish(bool accepted, bool destroy) {
+      if (replied) return;
+      replied = true;
+      JsonNode* res = nullptr;
+      if (accepted) {
+        const gchar* text = gtk_entry_buffer_get_text(gtk_entry_get_buffer(entry));
+        JsonObject* o = jsonutil::object_new();
+        json_object_set_string_member(o, "value", text ? text : "");
+        res = json_node_alloc();
+        json_node_init_object(res, o);
+        json_object_unref(o);
+      }
+      reply(jsonutil::rpc_ok(id, res));
+      json_node_free(id);
+      if (destroy) gtk_window_destroy(dlg);
+    }
+  };
+  auto ctx = std::make_shared<Ctx>();
+  ctx->dlg = dlg;
+  ctx->entry = GTK_ENTRY(entry);
+  ctx->id = id_copy;
+  ctx->reply = std::move(reply);
+
+  auto free_ctx = +[](gpointer data, GClosure*) { delete static_cast<std::shared_ptr<Ctx>*>(data); };
+
+  g_signal_connect_data(
+      ok_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer data) {
+        (*static_cast<std::shared_ptr<Ctx>*>(data))->finish(true, true);
+      }),
+      new std::shared_ptr<Ctx>(ctx), free_ctx, static_cast<GConnectFlags>(0));
+
+  g_signal_connect_data(
+      entry, "activate",
+      G_CALLBACK(+[](GtkEntry*, gpointer data) {
+        (*static_cast<std::shared_ptr<Ctx>*>(data))->finish(true, true);
+      }),
+      new std::shared_ptr<Ctx>(ctx), free_ctx, static_cast<GConnectFlags>(0));
+
+  g_signal_connect_data(
+      cancel_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer data) {
+        (*static_cast<std::shared_ptr<Ctx>*>(data))->finish(false, true);
+      }),
+      new std::shared_ptr<Ctx>(ctx), free_ctx, static_cast<GConnectFlags>(0));
+
+  g_signal_connect_data(
+      dlg, "close-request",
+      G_CALLBACK(+[](GtkWindow*, gpointer data) -> gboolean {
+        (*static_cast<std::shared_ptr<Ctx>*>(data))->finish(false, false);
+        return FALSE;
+      }),
+      new std::shared_ptr<Ctx>(ctx), free_ctx, static_cast<GConnectFlags>(0));
+
+  gtk_window_present(dlg);
+#endif
 }
 
 JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) {
@@ -950,7 +1517,7 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
     auto* w = require_window(p);
     if (auto icon_id = jsonutil::object_get_string(p, "icon_id")) {
       auto it = icons_.find(*icon_id);
-      if (it != icons_.end()) w->set_icon(it->second.texture);
+      if (it != icons_.end()) w->set_icon(it->second.pixbuf);
     }
     return jsonutil::bool_node(true);
   }
@@ -961,7 +1528,7 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
       if (it != menus_.end()) {
         gtk_widget_insert_action_group(GTK_WIDGET(w->window()), it->second.action_group_name.c_str(),
                                        G_ACTION_GROUP(it->second.action_group));
-        w->set_menubar(G_MENU_MODEL(it->second.menu));
+        w->set_menubar(*menu_id, G_MENU_MODEL(it->second.menu));
       }
     }
     return jsonutil::bool_node(true);
@@ -1041,13 +1608,27 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
   if (method == "tray.set_icon") {
     auto id = jsonutil::object_get_string(p, "tray_id");
     if (!id || trays_.find(*id) == trays_.end()) return jsonutil::bool_node(false);
-    trays_[*id].icon_id = jsonutil::object_get_string(p, "icon_id").value_or("");
+    auto icon_id = jsonutil::object_get_string(p, "icon_id").value_or("");
+    trays_[*id].icon_id = icon_id;
+    GdkPixbuf* pb = nullptr;
+    if (!icon_id.empty()) {
+      auto iit = icons_.find(icon_id);
+      if (iit != icons_.end()) pb = iit->second.pixbuf;
+    }
+    if (trays_[*id].sni) trays_[*id].sni->set_icon(pb);
     return jsonutil::bool_node(true);
   }
   if (method == "tray.set_menu") {
     auto id = jsonutil::object_get_string(p, "tray_id");
     if (!id || trays_.find(*id) == trays_.end()) return jsonutil::bool_node(false);
-    trays_[*id].menu_id = jsonutil::object_get_string(p, "menu_id").value_or("");
+    auto menu_id = jsonutil::object_get_string(p, "menu_id").value_or("");
+    trays_[*id].menu_id = menu_id;
+    std::vector<MenuItemModel> items;
+    if (!menu_id.empty()) {
+      auto mit = menus_.find(menu_id);
+      if (mit != menus_.end()) items = mit->second.items;
+    }
+    if (trays_[*id].sni) trays_[*id].sni->set_menu(menu_id, items);
     return jsonutil::bool_node(true);
   }
   if (method == "tray.destroy") {
@@ -1056,17 +1637,14 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
   }
 
   if (method == "notification.show") return notification_show(p);
-  if (method == "notification.close") {
-    // libnotify has no stable close-by-id without keeping handles; no-op success
-    return jsonutil::bool_node(true);
-  }
+  if (method == "notification.close") return notification_close(p);
 
   if (method == "icon.create") return icon_create(p);
   if (method == "icon.destroy") {
     if (auto id = jsonutil::object_get_string(p, "icon_id")) {
       auto it = icons_.find(*id);
       if (it != icons_.end()) {
-        if (it->second.texture) g_object_unref(it->second.texture);
+        if (it->second.pixbuf) g_object_unref(it->second.pixbuf);
         icons_.erase(it);
       }
     }
@@ -1082,7 +1660,7 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
     if (!lang || !*lang) lang = setlocale(LC_ALL, nullptr);
     std::string loc = lang ? lang : "en_US";
     // normalize to lowercase identifier-ish
-    for (auto& c : loc) c = static_cast<char>(tolower(c));
+    for (auto& c : loc) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     auto dot = loc.find('.');
     if (dot != std::string::npos) loc = loc.substr(0, dot);
     return jsonutil::string_node(loc);
@@ -1107,11 +1685,6 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
     if (auto c = jsonutil::object_get_string(p, "camera")) map["camera"] = *c;
     if (auto m = jsonutil::object_get_string(p, "microphone")) map["microphone"] = *m;
     return jsonutil::bool_node(true);
-  }
-
-  if (method == "dialog.choose_file" || method == "dialog.choose_directory" ||
-      method == "dialog.prompt") {
-    throw HostError{-32004, "dialog RPCs not implemented on Linux yet"};
   }
 
   throw HostError{-32601, "Method not found: " + method};
