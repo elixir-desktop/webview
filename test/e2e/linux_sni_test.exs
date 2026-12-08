@@ -3,24 +3,22 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
 
   @moduletag :e2e
 
-  alias DesktopWebview.{BeamFixture, Binary, Launcher, Transport}
+  if match?({:unix, :linux}, :os.type()) do
+    alias DesktopWebview.{BeamFixture, Binary, Launcher, Transport}
 
-  @linux match?({:unix, :linux}, :os.type())
+    # Minimal valid 1x1 RGBA PNG.
+    @png_1x1 Base.decode64!(
+               "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+             )
 
-  # Minimal valid 1x1 RGBA PNG.
-  @png_1x1 Base.decode64!(
-             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-           )
+    setup do
+      unless Binary.available?() do
+        flunk("DesktopWebView binary missing at #{Binary.path()}")
+      end
 
-  setup do
-    unless Binary.available?() do
-      flunk("DesktopWebView binary missing at #{Binary.path()}")
+      :ok
     end
 
-    :ok
-  end
-
-  if @linux do
     test "exposes StatusNotifierItem and DBusMenu on session bus and refreshes on menu.update" do
       unless System.get_env("DBUS_SESSION_BUS_ADDRESS") && System.find_executable("gdbus") do
         IO.puts("Skipping D-Bus SNI inspection: DBUS_SESSION_BUS_ADDRESS or gdbus missing")
@@ -259,40 +257,40 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
       assert_receive {:edw_event, "event.system.open_url", %{"url" => "ddrive://via-exe-ini"}},
                      5_000
     end
-  end
 
-  defp wait_for_sni_bus_name!(os_pid, seen \\ MapSet.new(), attempts \\ 30)
+    defp wait_for_sni_bus_name!(os_pid, seen \\ MapSet.new(), attempts \\ 30)
 
-  defp wait_for_sni_bus_name!(_os_pid, _seen, 0),
-    do: flunk("StatusNotifierItem bus name did not appear")
+    defp wait_for_sni_bus_name!(_os_pid, _seen, 0),
+      do: flunk("StatusNotifierItem bus name did not appear")
 
-  defp wait_for_sni_bus_name!(os_pid, seen, attempts) do
-    {out, 0} =
-      System.cmd("gdbus", [
-        "call",
-        "--session",
-        "--dest",
-        "org.freedesktop.DBus",
-        "--object-path",
-        "/org/freedesktop/DBus",
-        "--method",
-        "org.freedesktop.DBus.ListNames"
-      ])
+    defp wait_for_sni_bus_name!(os_pid, seen, attempts) do
+      {out, 0} =
+        System.cmd("gdbus", [
+          "call",
+          "--session",
+          "--dest",
+          "org.freedesktop.DBus",
+          "--object-path",
+          "/org/freedesktop/DBus",
+          "--method",
+          "org.freedesktop.DBus.ListNames"
+        ])
 
-    regex = ~r/org\.kde\.StatusNotifierItem-#{os_pid}-\d+/
+      regex = ~r/org\.kde\.StatusNotifierItem-#{os_pid}-\d+/
 
-    match =
-      Regex.scan(regex, out)
-      |> List.flatten()
-      |> Enum.find(fn name -> not MapSet.member?(seen, name) end)
+      match =
+        Regex.scan(regex, out)
+        |> List.flatten()
+        |> Enum.find(fn name -> not MapSet.member?(seen, name) end)
 
-    case match do
-      name when is_binary(name) ->
-        name
+      case match do
+        name when is_binary(name) ->
+          name
 
-      nil ->
-        Process.sleep(100)
-        wait_for_sni_bus_name!(os_pid, seen, attempts - 1)
+        nil ->
+          Process.sleep(100)
+          wait_for_sni_bus_name!(os_pid, seen, attempts - 1)
+      end
     end
   end
 end

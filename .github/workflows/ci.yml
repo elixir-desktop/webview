@@ -155,7 +155,9 @@ jobs:
         shell: pwsh
         run: |
           mix test --exclude menu_crash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           mix test --only menu_crash
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         env:
           DESKTOP_WEBVIEW_BINARY: ${{ github.workspace }}\priv\native\windows\DesktopWebView.exe
           WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --disable-gpu --disable-gpu-compositing
