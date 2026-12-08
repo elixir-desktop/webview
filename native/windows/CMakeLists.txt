@@ -65,6 +65,7 @@ target_link_libraries(DesktopWebView PRIVATE
   user32
   gdi32
   gdiplus
+  dwmapi
   comctl32
   advapi32
   shlwapi
