@@ -118,31 +118,6 @@ defmodule DesktopWebview.EventBridge do
     enqueue_open_url(state, params["url"] || params["path"])
   end
 
-  defp enqueue_open_url(state, url) when is_binary(url) do
-    state = %{state | pending_open: state.pending_open ++ [url], open_wait: 0}
-    flush_open_urls(state)
-  end
-
-  defp enqueue_open_url(state, _url), do: state
-
-  defp flush_open_urls(%{pending_open: []} = state), do: state
-
-  defp flush_open_urls(state) do
-    if Process.whereis(Desktop.Env) do
-      Enum.each(state.pending_open, fn url ->
-        Desktop.Env.notify_subscribers({:open_url, [url]})
-      end)
-
-      %{state | pending_open: [], open_wait: 0}
-    else
-      if state.open_wait < 200 do
-        Process.send_after(self(), :flush_open_urls, 50)
-      end
-
-      %{state | open_wait: state.open_wait + 1}
-    end
-  end
-
   defp dispatch("event.system.open_file", params, state) do
     path = params["path"] || params["url"]
 
@@ -196,6 +171,31 @@ defmodule DesktopWebview.EventBridge do
   end
 
   defp dispatch(_method, _params, state), do: state
+
+  defp enqueue_open_url(state, url) when is_binary(url) do
+    state = %{state | pending_open: state.pending_open ++ [url], open_wait: 0}
+    flush_open_urls(state)
+  end
+
+  defp enqueue_open_url(state, _url), do: state
+
+  defp flush_open_urls(%{pending_open: []} = state), do: state
+
+  defp flush_open_urls(state) do
+    if Process.whereis(Desktop.Env) do
+      Enum.each(state.pending_open, fn url ->
+        Desktop.Env.notify_subscribers({:open_url, [url]})
+      end)
+
+      %{state | pending_open: [], open_wait: 0}
+    else
+      if state.open_wait < 200 do
+        Process.send_after(self(), :flush_open_urls, 50)
+      end
+
+      %{state | open_wait: state.open_wait + 1}
+    end
+  end
 
   defp notify_notification(state, id, action) do
     if pid = Map.get(state.notifications, id) do
