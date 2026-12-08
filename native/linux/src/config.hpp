@@ -36,12 +36,14 @@ struct HostConfig {
   std::optional<std::string> beam_cookie_file;
   Instances instances = Instances::Multi;
   std::optional<std::string> instance_id;
+  std::optional<std::string> app_id;
 
   static HostConfig parse(int argc, char** argv);
 
   std::string resources_root() const;
   std::optional<std::string> resolve_ini_path() const;
   std::string resolved_instance_id() const;
+  std::string resolved_app_id() const;
   std::string exe_basename() const;
 
  private:

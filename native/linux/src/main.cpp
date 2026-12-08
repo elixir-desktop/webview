@@ -32,7 +32,13 @@ int main(int argc, char** argv) {
   if (config.test_rpc && !g_getenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"))
     g_setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", FALSE);
 
+  g_set_prgname(config.resolved_app_id().c_str());
+
+#ifdef EDW_GTK3
+  gtk_init(&argc, &argv);
+#else
   gtk_init();
+#endif
 
   auto host = std::make_unique<HostController>(std::move(config));
   if (lock) {

@@ -54,7 +54,7 @@ jobs:
           DESKTOP_WEBVIEW_BINARY: ${{ github.workspace }}/priv/native/macos/DesktopWebView
 
   linux-e2e:
-    name: Linux host + E2E
+    name: Linux host + E2E (GTK 4)
     runs-on: ubuntu-latest
     env:
       NO_WX: "1"
@@ -80,6 +80,46 @@ jobs:
       - name: Build host
         run: ./scripts/build_linux.sh
       - run: mix deps.get
+      - name: E2E under Xvfb
+        run: |
+          dbus-run-session -- xvfb-run -a mix test --exclude menu_crash
+          dbus-run-session -- xvfb-run -a mix test --only menu_crash
+        env:
+          DESKTOP_WEBVIEW_BINARY: ${{ github.workspace }}/priv/native/linux/DesktopWebView
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+
+  linux-ubuntu20-e2e:
+    name: Linux host + E2E (Ubuntu 20.04 GTK 3)
+    runs-on: ubuntu-latest
+    container:
+      image: hexpm/elixir:1.18.3-erlang-26.2.5.10-ubuntu-focal-20250404
+    env:
+      NO_WX: "1"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install GTK 3 / WebKit2GTK 4.0 / Xvfb / DBus
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq \
+            build-essential cmake pkg-config git \
+            libgtk-3-dev libwebkit2gtk-4.0-dev \
+            libnotify-dev libjson-glib-dev \
+            xvfb dbus-x11 libglib2.0-bin procps
+      - uses: actions/checkout@v4
+      - name: Checkout desktop (path dep)
+        uses: actions/checkout@v4
+        with:
+          repository: elixir-desktop/desktop
+          path: desktop
+      - name: Build host (GTK 3)
+        run: EDW_GTK=3 ./scripts/build_linux.sh
+      - run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get
       - name: E2E under Xvfb
         run: |
           dbus-run-session -- xvfb-run -a mix test --exclude menu_crash

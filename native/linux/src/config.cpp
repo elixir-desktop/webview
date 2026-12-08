@@ -139,6 +139,8 @@ HostConfig HostConfig::parse(int argc, char** argv) {
         cfg.instances = (v == "single") ? Instances::Single : Instances::Multi;
       } else if (body.rfind("instance-id=", 0) == 0) {
         cfg.instance_id = body.substr(12);
+      } else if (body.rfind("app-id=", 0) == 0) {
+        cfg.app_id = body.substr(7);
       } else {
         fprintf(stderr, "unknown --edw flag: %s\n", a.c_str());
       }
@@ -163,7 +165,10 @@ std::string HostConfig::resources_root() const {
 
 std::optional<std::string> HostConfig::resolve_ini_path() const {
   if (config_path) return *config_path;
-  auto beside = join_path(resources_root(), "DesktopWebView.ini");
+  auto root = resources_root();
+  auto beside_exe = join_path(root, exe_basename() + ".ini");
+  if (file_exists(beside_exe)) return beside_exe;
+  auto beside = join_path(root, "DesktopWebView.ini");
   if (file_exists(beside)) return beside;
   return std::nullopt;
 }
@@ -183,6 +188,11 @@ std::string HostConfig::exe_basename() const {
 std::string HostConfig::resolved_instance_id() const {
   if (instance_id && !instance_id->empty()) return *instance_id;
   return exe_basename();
+}
+
+std::string HostConfig::resolved_app_id() const {
+  if (app_id && !app_id->empty()) return *app_id;
+  return resolved_instance_id();
 }
 
 void HostConfig::apply_ini() {
@@ -213,6 +223,9 @@ void HostConfig::apply_ini() {
     instances = (*v == "single") ? Instances::Single : Instances::Multi;
   }
   if (auto v = ini.get("lifetime", "instance_id")) instance_id = *v;
+  if (!app_id) {
+    if (auto v = ini.get("linux", "app_id")) app_id = *v;
+  }
   if (auto v = ini.get("beam", "enabled")) {
     beam_enabled = !(*v == "false" || *v == "0");
   }
