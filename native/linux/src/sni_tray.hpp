@@ -41,6 +41,7 @@ class SniTray {
   void register_with_watcher();
   void emit_sni_signal(const char* name);
   void emit_layout_updated();
+  void emit_menu_properties_changed();
 
   const MenuItemModel* find_menu_node(int32_t id) const;
   GVariant* build_layout_variant(const MenuItemModel& node, int32_t depth,

@@ -115,11 +115,16 @@ GdkPixbuf* pixbuf_from_png_bytes(const std::vector<uint8_t>& png) {
   return pb;
 }
 
-void cleanup_notification_entry(NotificationEntry& entry) {
+void cleanup_notification_entry(NotificationEntry& entry, bool close_banner = true) {
   if (entry.handle) {
     if (entry.closed_handler != 0) {
       g_signal_handler_disconnect(entry.handle, entry.closed_handler);
       entry.closed_handler = 0;
+    }
+    if (close_banner) {
+      GError* err = nullptr;
+      notify_notification_close(entry.handle, &err);
+      if (err) g_error_free(err);
     }
     g_object_unref(entry.handle);
     entry.handle = nullptr;
@@ -1056,10 +1061,10 @@ JsonNode* HostController::icon_create(JsonObject* params) {
   return n;
 }
 
-void HostController::erase_notification(const std::string& id) {
+void HostController::erase_notification(const std::string& id, bool close_banner) {
   auto it = notifications_.find(id);
   if (it == notifications_.end()) return;
-  if (it->second) cleanup_notification_entry(*it->second);
+  if (it->second) cleanup_notification_entry(*it->second, close_banner);
   notifications_.erase(it);
 }
 
@@ -1113,7 +1118,7 @@ JsonNode* HostController::notification_show(JsonObject* params) {
             json_object_set_string_member(o, "notification_id", nid.c_str());
             notify_object(host->server_, "event.notification.dismiss", o);
           }
-          host->erase_notification(nid);
+          host->erase_notification(nid, false);
         }
       }),
       closed_weak,
@@ -1126,7 +1131,7 @@ JsonNode* HostController::notification_show(JsonObject* params) {
   if (!notify_notification_show(entry->handle, &err)) {
     fprintf(stderr, "notification: %s: %s\n", title.c_str(), message.c_str());
     if (err) g_error_free(err);
-    erase_notification(id);
+    cleanup_notification_entry(*entry, false);
   } else {
     notifications_[id] = entry;
   }
@@ -1141,17 +1146,7 @@ JsonNode* HostController::notification_show(JsonObject* params) {
 
 JsonNode* HostController::notification_close(JsonObject* params) {
   if (auto id = jsonutil::object_get_string(params, "notification_id")) {
-    auto it = notifications_.find(*id);
-    if (it != notifications_.end() && it->second && it->second->handle) {
-      if (it->second->closed_handler != 0) {
-        g_signal_handler_disconnect(it->second->handle, it->second->closed_handler);
-        it->second->closed_handler = 0;
-      }
-      GError* err = nullptr;
-      notify_notification_close(it->second->handle, &err);
-      if (err) g_error_free(err);
-    }
-    erase_notification(*id);
+    erase_notification(*id, true);
   }
   return jsonutil::bool_node(true);
 }
@@ -1217,9 +1212,23 @@ void HostController::dialog_choose_async(JsonObject* params, bool directories, J
   GtkFileDialog* dlg = gtk_file_dialog_new();
   gtk_file_dialog_set_title(dlg, title.c_str());
   if (default_path && !default_path->empty()) {
-    GFile* folder = g_file_new_for_path(default_path->c_str());
-    gtk_file_dialog_set_initial_folder(dlg, folder);
-    g_object_unref(folder);
+    if (g_file_test(default_path->c_str(), G_FILE_TEST_IS_DIR)) {
+      GFile* folder = g_file_new_for_path(default_path->c_str());
+      gtk_file_dialog_set_initial_folder(dlg, folder);
+      g_object_unref(folder);
+    } else if (!directories && g_file_test(default_path->c_str(), G_FILE_TEST_EXISTS)) {
+      GFile* file = g_file_new_for_path(default_path->c_str());
+      gtk_file_dialog_set_initial_file(dlg, file);
+      g_object_unref(file);
+    } else {
+      gchar* dir = g_path_get_dirname(default_path->c_str());
+      if (dir && g_file_test(dir, G_FILE_TEST_IS_DIR)) {
+        GFile* folder = g_file_new_for_path(dir);
+        gtk_file_dialog_set_initial_folder(dlg, folder);
+        g_object_unref(folder);
+      }
+      g_free(dir);
+    }
   }
   struct Ctx {
     JsonNode* id;

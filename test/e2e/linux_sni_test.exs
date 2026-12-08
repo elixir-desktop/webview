@@ -27,10 +27,7 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
       else
         {:ok, launcher} = Launcher.start(test_rpc: true, lifetime: :reconnect)
 
-        on_exit(fn ->
-          Launcher.stop(launcher)
-          System.cmd("pkill", ["-f", "DesktopWebView --edw-no-beam"], stderr_to_stdout: true)
-        end)
+        on_exit(fn -> BeamFixture.stop_host(launcher) end)
 
         BeamFixture.attach_transport!(launcher.listen_port)
         Transport.subscribe(self())
@@ -54,7 +51,7 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
         assert {:ok, %{"tray_id" => tid}} =
                  Transport.call("tray.create", %{"icon_id" => iid, "menu_id" => mid})
 
-        bus_name = wait_for_sni_bus_name!()
+        bus_name = wait_for_sni_bus_name!(launcher.os_pid)
 
         {props_out, 0} =
           System.cmd("gdbus", [
@@ -146,6 +143,91 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
       end
     end
 
+    test "menu-less tray reports ItemIsMenu=false and updates when tray.set_menu attaches a menu" do
+      unless System.get_env("DBUS_SESSION_BUS_ADDRESS") && System.find_executable("gdbus") do
+        IO.puts("Skipping D-Bus SNI inspection: DBUS_SESSION_BUS_ADDRESS or gdbus missing")
+      else
+        {:ok, launcher} = Launcher.start(test_rpc: true, lifetime: :reconnect)
+        on_exit(fn -> BeamFixture.stop_host(launcher) end)
+
+        BeamFixture.attach_transport!(launcher.listen_port)
+        Transport.subscribe(self())
+
+        assert {:ok, %{"icon_id" => iid}} =
+                 Transport.call("icon.create", %{
+                   "png_base64" => Base.encode64(@png_1x1)
+                 })
+
+        assert {:ok, %{"tray_id" => tid}} = Transport.call("tray.create", %{"icon_id" => iid})
+
+        bus_name = wait_for_sni_bus_name!(launcher.os_pid)
+
+        {props_before, 0} =
+          System.cmd("gdbus", [
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            "/StatusNotifierItem",
+            "--method",
+            "org.freedesktop.DBus.Properties.GetAll",
+            "org.kde.StatusNotifierItem"
+          ])
+
+        assert props_before =~ "'ItemIsMenu': <false>"
+        assert props_before =~ "'Menu': <objectpath '/NO_DBUSMENU'>"
+
+        {_, 0} =
+          System.cmd("gdbus", [
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            "/StatusNotifierItem",
+            "--method",
+            "org.kde.StatusNotifierItem.Activate",
+            "0",
+            "0"
+          ])
+
+        assert_receive {:edw_event, "event.tray.click", %{"tray_id" => ^tid}}, 3_000
+
+        dom = %{
+          "tag" => "menu",
+          "attrs" => %{},
+          "children" => [
+            %{"tag" => "item", "attrs" => %{"onclick" => "open"}, "children" => ["Open"]}
+          ]
+        }
+
+        assert {:ok, %{"menu_id" => mid}} =
+                 Transport.call("menu.create", %{"kind" => "popup", "dom" => dom})
+
+        assert {:ok, true} =
+                 Transport.call("tray.set_menu", %{"tray_id" => tid, "menu_id" => mid})
+
+        {props_after, 0} =
+          System.cmd("gdbus", [
+            "call",
+            "--session",
+            "--dest",
+            bus_name,
+            "--object-path",
+            "/StatusNotifierItem",
+            "--method",
+            "org.freedesktop.DBus.Properties.GetAll",
+            "org.kde.StatusNotifierItem"
+          ])
+
+        assert props_after =~ "'ItemIsMenu': <true>"
+        assert props_after =~ "'Menu': <objectpath '/MenuBar'>"
+
+        assert {:ok, true} = Transport.call("tray.destroy", %{"tray_id" => tid})
+      end
+    end
+
     test "resolves <exe_basename>.ini beside executable without --edw-config" do
       dir = BeamFixture.tmp_dir("edw-exe-ini")
       on_exit(fn -> File.rm_rf(dir) end)
@@ -179,11 +261,12 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
     end
   end
 
-  defp wait_for_sni_bus_name!(attempts \\ 30)
+  defp wait_for_sni_bus_name!(os_pid, seen \\ MapSet.new(), attempts \\ 30)
 
-  defp wait_for_sni_bus_name!(0), do: flunk("StatusNotifierItem bus name did not appear")
+  defp wait_for_sni_bus_name!(_os_pid, _seen, 0),
+    do: flunk("StatusNotifierItem bus name did not appear")
 
-  defp wait_for_sni_bus_name!(attempts) do
+  defp wait_for_sni_bus_name!(os_pid, seen, attempts) do
     {out, 0} =
       System.cmd("gdbus", [
         "call",
@@ -196,13 +279,20 @@ defmodule DesktopWebview.E2E.LinuxSniTest do
         "org.freedesktop.DBus.ListNames"
       ])
 
-    case Regex.run(~r/org\.kde\.StatusNotifierItem-\d+-\d+/, out) do
-      [name] ->
+    regex = ~r/org\.kde\.StatusNotifierItem-#{os_pid}-\d+/
+
+    match =
+      Regex.scan(regex, out)
+      |> List.flatten()
+      |> Enum.find(fn name -> not MapSet.member?(seen, name) end)
+
+    case match do
+      name when is_binary(name) ->
         name
 
       nil ->
         Process.sleep(100)
-        wait_for_sni_bus_name!(attempts - 1)
+        wait_for_sni_bus_name!(os_pid, seen, attempts - 1)
     end
   end
 end

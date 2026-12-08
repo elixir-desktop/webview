@@ -230,12 +230,16 @@ void SniTray::set_icon(GdkPixbuf* pixbuf) {
 }
 
 void SniTray::set_menu(std::string menu_id, const std::vector<MenuItemModel>& items) {
+  bool had_menu = !menu_id_.empty();
   menu_id_ = std::move(menu_id);
   root_menu_.id = 0;
   root_menu_.children = items;
   rebuild_menu_index();
   menu_revision_++;
   emit_layout_updated();
+  if (had_menu != !menu_id_.empty()) {
+    emit_menu_properties_changed();
+  }
 }
 
 void SniTray::rebuild_menu_index() {
@@ -259,6 +263,25 @@ void SniTray::emit_layout_updated() {
   g_dbus_connection_emit_signal(conn_, nullptr, "/MenuBar", "com.canonical.dbusmenu",
                                 "LayoutUpdated", g_variant_new("(ui)", menu_revision_, 0),
                                 nullptr);
+}
+
+void SniTray::emit_menu_properties_changed() {
+  if (!conn_ || sni_reg_id_ == 0) return;
+  GVariantBuilder changed;
+  g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&changed, "{sv}", "ItemIsMenu",
+                        g_variant_new_boolean(!menu_id_.empty()));
+  g_variant_builder_add(
+      &changed, "{sv}", "Menu",
+      g_variant_new_object_path(menu_id_.empty() ? "/NO_DBUSMENU" : "/MenuBar"));
+  GVariantBuilder invalidated;
+  g_variant_builder_init(&invalidated, G_VARIANT_TYPE("as"));
+  g_dbus_connection_emit_signal(
+      conn_, nullptr, "/StatusNotifierItem", "org.freedesktop.DBus.Properties",
+      "PropertiesChanged",
+      g_variant_new("(s@a{sv}@as)", "org.kde.StatusNotifierItem",
+                    g_variant_builder_end(&changed), g_variant_builder_end(&invalidated)),
+      nullptr);
 }
 
 void SniTray::register_with_watcher() {
@@ -409,10 +432,10 @@ GVariant* SniTray::sni_get_property(GDBusConnection*, const gchar*, const gchar*
     return g_variant_new_string("");
   }
   if (g_strcmp0(property_name, "Menu") == 0) {
-    return g_variant_new_object_path("/MenuBar");
+    return g_variant_new_object_path(self->menu_id_.empty() ? "/NO_DBUSMENU" : "/MenuBar");
   }
   if (g_strcmp0(property_name, "ItemIsMenu") == 0) {
-    return g_variant_new_boolean(TRUE);
+    return g_variant_new_boolean(!self->menu_id_.empty());
   }
   if (g_strcmp0(property_name, "IconName") == 0 ||
       g_strcmp0(property_name, "OverlayIconName") == 0 ||

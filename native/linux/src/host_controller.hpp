@@ -102,7 +102,7 @@ class HostController {
   JsonNode* icon_create(JsonObject* params);
   JsonNode* notification_show(JsonObject* params);
   JsonNode* notification_close(JsonObject* params);
-  void erase_notification(const std::string& id);
+  void erase_notification(const std::string& id, bool close_banner = true);
 
   void dialog_choose_async(JsonObject* params, bool directories, JsonNode* id_copy,
                            RpcServer::ReplyFn reply);
