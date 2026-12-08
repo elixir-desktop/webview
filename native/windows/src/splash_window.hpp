@@ -30,6 +30,9 @@ class SplashWindow {
   void paint(HWND hwnd);
   void load_icon(const std::optional<std::wstring>& icon_path);
   void clear_logo();
+  void apply_window_frame(HWND hwnd);
+  void ensure_font();
+  void clear_font();
 
   HWND hwnd_ = nullptr;
   // Prefer GDI+ image for PNG/JPEG (sharp DrawImage). Fall back to HICON for
@@ -37,5 +40,7 @@ class SplashWindow {
   Gdiplus::Image* image_ = nullptr;
   HICON icon_ = nullptr;
   bool owns_icon_ = false;
+  HFONT font_ = nullptr;
+  UINT dpi_ = 96;
   std::wstring status_;
 };
