@@ -202,7 +202,9 @@ LRESULT HostController::on_host_message(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return 0;
   }
   if (msg == WM_EDW_FORCE_RESTART) {
-    force_restart_beam();
+    if (restart_requested_ && wParam == static_cast<WPARAM>(restart_token_)) {
+      force_restart_beam();
+    }
     return 0;
   }
   if (msg == WM_TIMER && wParam == kRespawnTimerId) {
@@ -214,7 +216,10 @@ LRESULT HostController::on_host_message(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return 0;
   }
   if (msg == WM_TIMER && wParam == kRestartKillTimerId) {
-    force_restart_beam();
+    stop_restart_kill_timer();
+    if (restart_requested_) {
+      force_restart_beam();
+    }
     return 0;
   }
   if (msg == WM_TIMER && wParam == kDisconnectWatchdogTimerId) {
@@ -338,8 +343,7 @@ void HostController::force_restart_beam() {
   terminate_beam_tree();
   reset_session();
   if (!config_.beam_enabled || config_.no_beam) return;
-  set_splash_status(L"Restarting");
-  spawn_beam();
+  spawn_beam(L"Restarting");
 }
 
 void HostController::clear_beam_watch() {
@@ -468,8 +472,7 @@ void HostController::beam_did_exit() {
   }
   if (intentional_restart) {
     if (!config_.beam_enabled || config_.no_beam) return;
-    set_splash_status(L"Restarting");
-    spawn_beam();
+    spawn_beam(L"Restarting");
     return;
   }
   if (!config_.restart_beam) return;
@@ -528,9 +531,9 @@ std::string HostController::next_id(const std::string& prefix) {
   return prefix + std::to_string(id_counter_);
 }
 
-void HostController::spawn_beam() {
+void HostController::spawn_beam(const wchar_t* splash_status) {
   if (splash_enabled() && windows_.empty()) {
-    set_splash_status(L"Starting app");
+    set_splash_status(splash_status ? splash_status : L"Starting app");
   }
   auto root = config_.resources_root();
   std::string beam_dir =
@@ -1311,7 +1314,8 @@ jsonutil::Json HostController::dispatch(const std::string& method, const jsonuti
   }
 
   if (method == "system.restart") {
-    if (!config_.beam_enabled || config_.no_beam || !beam_process_) {
+    if (config_.lifetime != Lifetime::Reconnect || !config_.beam_enabled || config_.no_beam ||
+        !beam_process_) {
       return false;
     }
     int64_t raw_grace = jsonutil::get_int(p, "grace_ms").value_or(kDefaultRestartGraceMs);
@@ -1331,8 +1335,9 @@ jsonutil::Json HostController::dispatch(const std::string& method, const jsonuti
     }
     reset_session();
     set_splash_status(L"Restarting");
+    ++restart_token_;
     if (grace_ms == 0) {
-      PostMessageW(hwnd_, WM_EDW_FORCE_RESTART, 0, 0);
+      if (hwnd_) PostMessageW(hwnd_, WM_EDW_FORCE_RESTART, static_cast<WPARAM>(restart_token_), 0);
     } else if (hwnd_) {
       restart_kill_timer_id_ = SetTimer(hwnd_, kRestartKillTimerId, grace_ms, nullptr);
     }

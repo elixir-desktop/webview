@@ -166,9 +166,11 @@ defmodule DesktopWebview.E2E.RestartTest do
            end)
 
     BeamFixture.attach_transport!(launcher.listen_port)
+    child_pids = BeamFixture.direct_children(launcher.os_pid)
+    assert child_pids != []
     assert {:ok, true} = DesktopWebview.Transport.call("system.prepare_quit", %{})
     before = BeamFixture.count_lines(Path.join(root, "starts.log"))
-    BeamFixture.kill_direct_children!(launcher.os_pid)
+    BeamFixture.kill_pids!(child_pids)
 
     assert BeamFixture.wait_until(fn -> not host_alive?(launcher) end, 8_000),
            "expected host to exit after prepare_quit + BEAM death"
@@ -255,11 +257,13 @@ defmodule DesktopWebview.E2E.RestartTest do
            end)
 
     BeamFixture.attach_transport!(launcher.listen_port)
+    child_pids = BeamFixture.direct_children(launcher.os_pid)
+    assert child_pids != []
     before = BeamFixture.count_lines(Path.join(root, "starts.log"))
     t0 = System.monotonic_time(:millisecond)
 
     assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 3_000})
-    BeamFixture.kill_direct_children!(launcher.os_pid)
+    BeamFixture.kill_pids!(child_pids)
 
     assert BeamFixture.wait_until(
              fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) > before end,
@@ -269,6 +273,91 @@ defmodule DesktopWebview.E2E.RestartTest do
 
     elapsed = System.monotonic_time(:millisecond) - t0
     assert elapsed < 2_500, "expected respawn well before grace_ms/backoff, got #{elapsed}ms"
+    assert host_alive?(launcher)
+  end
+
+  test "system.restart returns false in coupled lifetime mode" do
+    root = BeamFixture.tmp_dir("edw-system-restart-coupled")
+
+    fx =
+      BeamFixture.write_restart_fixture!(root,
+        stay_up: true,
+        lifetime_ini: """
+        mode = coupled
+        """
+      )
+
+    {:ok, launcher} =
+      Launcher.start(
+        no_beam: false,
+        test_rpc: false,
+        lifetime: :coupled,
+        extra_args: ["--edw-config=#{fx.ini}"]
+      )
+
+    on_exit(fn ->
+      stop_host(launcher)
+      kill_fixture_children(root)
+      File.rm_rf(root)
+    end)
+
+    assert BeamFixture.wait_until(fn ->
+             BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
+           end)
+
+    BeamFixture.attach_transport!(launcher.listen_port)
+    before = BeamFixture.count_lines(Path.join(root, "starts.log"))
+
+    assert {:ok, false} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 100})
+    Process.sleep(300)
+    assert BeamFixture.count_lines(Path.join(root, "starts.log")) == before
+    assert host_alive?(launcher)
+  end
+
+  test "system.restart with grace_ms 0 restarts cleanly once" do
+    root = BeamFixture.tmp_dir("edw-system-restart-zero")
+
+    fx =
+      BeamFixture.write_restart_fixture!(root,
+        stay_up: true,
+        lifetime_ini: """
+        restart_backoff_ms = 5000
+        """
+      )
+
+    {:ok, launcher} =
+      Launcher.start(
+        no_beam: false,
+        test_rpc: false,
+        extra_args: ["--edw-config=#{fx.ini}"]
+      )
+
+    on_exit(fn ->
+      stop_host(launcher)
+      kill_fixture_children(root)
+      File.rm_rf(root)
+    end)
+
+    assert BeamFixture.wait_until(fn ->
+             BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
+           end)
+
+    BeamFixture.attach_transport!(launcher.listen_port)
+    before = BeamFixture.count_lines(Path.join(root, "starts.log"))
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 0})
+
+    assert BeamFixture.wait_until(
+             fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) > before end,
+             3_000
+           ),
+           "expected immediate force-restart; starts=#{inspect(File.read(Path.join(root, "starts.log")))}"
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert elapsed < 3_000, "expected restart under 3000ms, got #{elapsed}ms"
+    Process.sleep(400)
+    assert BeamFixture.count_lines(Path.join(root, "starts.log")) == before + 1
     assert host_alive?(launcher)
   end
 

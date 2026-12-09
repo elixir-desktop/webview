@@ -30,6 +30,8 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     private(set) var quitRequested = false
     /// True after `system.restart`; BEAM exit respawns immediately without backoff.
     private var restartRequested = false
+    /// Generation counter preventing stale restart callbacks from firing across cycles.
+    private var restartToken: UInt64 = 0
     /// When true, `applicationShouldTerminate` may finish tearing down the host.
     private(set) var readyToTerminate = false
     /// Set by `system.prepare_quit` so a BEAM exit during this window is
@@ -718,7 +720,7 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
             markPrepareQuitWindow()
             return .bool(true)
         case "system.restart":
-            guard config.beamEnabled && !config.noBeam && beamProcess != nil else {
+            guard config.lifetime == .reconnect && config.beamEnabled && !config.noBeam && beamProcess != nil else {
                 return .bool(false)
             }
             let rawGrace = params?["grace_ms"]?.intValue ?? defaultRestartGraceMs
@@ -731,19 +733,18 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
             restartTimer?.cancel()
             restartTimer = nil
             resetSession()
-            if graceMs == 0 {
-                DispatchQueue.main.async { [weak self] in
-                    self?.forceRestartBeam()
-                }
-            } else {
-                let timer = DispatchSource.makeTimerSource(queue: .main)
-                timer.schedule(deadline: .now() + .milliseconds(graceMs))
-                timer.setEventHandler { [weak self] in
-                    self?.forceRestartBeam()
-                }
-                restartKillTimer = timer
-                timer.resume()
+            restartToken &+= 1
+            let token = restartToken
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: graceMs == 0 ? .now() : .now() + .milliseconds(graceMs))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                guard self.restartRequested && self.restartToken == token else { return }
+                self.stopRestartKillTimer()
+                self.forceRestartBeam()
             }
+            restartKillTimer = timer
+            timer.resume()
             return .bool(true)
         case "system.set_permission_policy":
             guard let origin = params?["origin"]?.stringValue else { throw HostError(-32602, "origin") }

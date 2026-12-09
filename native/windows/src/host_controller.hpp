@@ -59,7 +59,7 @@ class HostController {
  private:
   void client_disconnected();
   void reset_session();
-  void spawn_beam();
+  void spawn_beam(const wchar_t* splash_status = L"Starting app");
   void terminate_beam_tree();
   void force_restart_beam();
   void beam_did_exit();
@@ -127,6 +127,7 @@ class HostController {
   bool initialized_ = false;
   bool quit_initiated_ = false;
   bool restart_requested_ = false;
+  uintptr_t restart_token_ = 0;
   // Tick count deadline for system.prepare_quit (0 = no window).
   ULONGLONG expected_beam_exit_until_ = 0;
   int id_counter_ = 0;

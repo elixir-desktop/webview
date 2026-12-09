@@ -1773,7 +1773,8 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
     return jsonutil::bool_node(true);
   }
   if (method == "system.restart") {
-    if (!config_.beam_enabled || config_.no_beam || beam_pid_ <= 0) {
+    if (config_.lifetime != Lifetime::Reconnect || !config_.beam_enabled || config_.no_beam ||
+        beam_pid_ <= 0) {
       return jsonutil::bool_node(false);
     }
     gint64 raw_grace = jsonutil::object_get_int(p, "grace_ms").value_or(kDefaultRestartGraceMs);
@@ -1793,9 +1794,13 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
     }
     reset_session();
     if (grace_ms == 0) {
-      g_idle_add(
+      restart_kill_timer_id_ = g_idle_add(
           +[](gpointer data) -> gboolean {
-            static_cast<HostController*>(data)->force_restart_beam();
+            auto* self = static_cast<HostController*>(data);
+            self->restart_kill_timer_id_ = 0;
+            if (self->restart_requested_) {
+              self->force_restart_beam();
+            }
             return G_SOURCE_REMOVE;
           },
           this);
@@ -1805,7 +1810,9 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
           +[](gpointer data) -> gboolean {
             auto* self = static_cast<HostController*>(data);
             self->restart_kill_timer_id_ = 0;
-            self->force_restart_beam();
+            if (self->restart_requested_) {
+              self->force_restart_beam();
+            }
             return G_SOURCE_REMOVE;
           },
           this);
