@@ -54,17 +54,22 @@ class HostController {
   static constexpr UINT WM_EDW_RESPAWN = WM_APP + 14;
   static constexpr UINT WM_EDW_INSTANCE_ACTIVATE = WM_APP + 15;
   static constexpr UINT WM_EDW_INSTANCE_EVAL = WM_APP + 16;
+  static constexpr UINT WM_EDW_FORCE_RESTART = WM_APP + 17;
 
  private:
   void client_disconnected();
   void reset_session();
-  void spawn_beam();
+  void spawn_beam(const wchar_t* splash_status = L"Starting app");
+  void terminate_beam_tree();
+  void force_restart_beam();
   void beam_did_exit();
   void schedule_beam_respawn();
   void watch_beam_process();
   void clear_beam_watch();
   void start_liveness_timer();
   void stop_liveness_timer();
+  void stop_restart_kill_timer();
+  void stop_disconnect_watchdog();
   void check_beam_liveness();
   bool beam_child_alive() const;
   bool clean_exit_expected() const;
@@ -121,6 +126,8 @@ class HostController {
   SplashWindow splash_;
   bool initialized_ = false;
   bool quit_initiated_ = false;
+  bool restart_requested_ = false;
+  uintptr_t restart_token_ = 0;
   // Tick count deadline for system.prepare_quit (0 = no window).
   ULONGLONG expected_beam_exit_until_ = 0;
   int id_counter_ = 0;
@@ -129,10 +136,17 @@ class HostController {
   UINT next_menu_cmd_ = 1000;
   UINT_PTR respawn_timer_id_ = 0;
   UINT_PTR liveness_timer_id_ = 0;
+  UINT_PTR restart_kill_timer_id_ = 0;
+  UINT_PTR disconnect_watchdog_timer_id_ = 0;
   static constexpr UINT_PTR kRespawnTimerId = 1;
   static constexpr UINT_PTR kLivenessTimerId = 2;
+  static constexpr UINT_PTR kRestartKillTimerId = 3;
+  static constexpr UINT_PTR kDisconnectWatchdogTimerId = 4;
   static constexpr DWORD kLivenessIntervalMs = 1000;
   static constexpr ULONGLONG kPrepareQuitWindowMs = 3000;
+  static constexpr UINT kDefaultRestartGraceMs = 500;
+  static constexpr UINT kMaxRestartGraceMs = 5000;
+  static constexpr UINT kDisconnectWatchdogMs = 3000;
   std::map<std::string, std::unique_ptr<WebWindow>> windows_;
   std::map<std::string, std::string> webviews_;
   std::map<std::string, MenuEntry> menus_;
@@ -140,6 +154,7 @@ class HostController {
   std::map<std::string, IconEntry> icons_;
   std::map<std::string, std::map<std::string, std::string>> permission_policy_;
   HANDLE beam_process_ = nullptr;
+  HANDLE beam_job_ = nullptr;
   HANDLE beam_wait_ = nullptr;
   bool forwarded_launch_args_ = false;
 };

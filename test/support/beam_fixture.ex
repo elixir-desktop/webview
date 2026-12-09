@@ -210,7 +210,7 @@ defmodule DesktopWebview.BeamFixture do
     %{root: root, ini: ini, recovery: recovery, script: script}
   end
 
-  def kill_direct_children!(parent_pid) when is_integer(parent_pid) do
+  def direct_children(parent_pid) when is_integer(parent_pid) do
     case :os.type() do
       {:win32, _} ->
         ps = """
@@ -221,20 +221,35 @@ defmodule DesktopWebview.BeamFixture do
         {out, _} =
           System.cmd("powershell", ["-NoProfile", "-Command", ps], stderr_to_stdout: true)
 
-        for pid <- String.split(out, "\n", trim: true), pid != "" do
-          System.cmd("taskkill", ["/F", "/T", "/PID", String.trim(pid)], stderr_to_stdout: true)
+        out
+        |> String.split("\n", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+
+      _ ->
+        # pgrep -P works on both Linux and macOS; GNU `ps --ppid` does not.
+        {out, _} =
+          System.cmd("pgrep", ["-P", Integer.to_string(parent_pid)], stderr_to_stdout: true)
+
+        out
+        |> String.split("\n", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  def kill_pids!(pids) when is_list(pids) do
+    case :os.type() do
+      {:win32, _} ->
+        for pid <- pids do
+          System.cmd("taskkill", ["/F", "/T", "/PID", pid], stderr_to_stdout: true)
         end
 
         :ok
 
       _ ->
-        # pgrep -P works on both Linux and macOS; GNU `ps --ppid` does not.
         # Kill the whole tree: stay_up stubs are `sh` with a `sleep` grandchild.
-        {out, _} =
-          System.cmd("pgrep", ["-P", Integer.to_string(parent_pid)], stderr_to_stdout: true)
-
-        for pid <- String.split(out, "\n", trim: true) do
-          child = String.trim(pid)
+        for child <- pids do
           {grand, _} = System.cmd("pgrep", ["-P", child], stderr_to_stdout: true)
 
           for gpid <- String.split(grand, "\n", trim: true) do
@@ -246,6 +261,12 @@ defmodule DesktopWebview.BeamFixture do
 
         :ok
     end
+  end
+
+  def kill_direct_children!(parent_pid) when is_integer(parent_pid) do
+    parent_pid
+    |> direct_children()
+    |> kill_pids!()
   end
 
   def count_lines(path) do

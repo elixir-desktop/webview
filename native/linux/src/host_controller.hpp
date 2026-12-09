@@ -63,12 +63,16 @@ class HostController {
   void client_disconnected();
   void reset_session();
   void spawn_beam(bool pass_launch_args = false);
+  void terminate_beam_tree(bool force = true);
+  void force_restart_beam();
   // Called from a glib child-watch source whenever BEAM exits.
   void beam_did_exit();
   // Schedule a delayed respawn via glib main-loop timer.
   void schedule_beam_respawn();
   void start_liveness_timer();
   void stop_liveness_timer();
+  void stop_restart_kill_timer();
+  void stop_disconnect_watchdog();
   void check_beam_liveness();
   bool beam_child_alive() const;
   bool clean_exit_expected() const;
@@ -129,11 +133,17 @@ class HostController {
   // Respawn bookkeeping (mirror of Swift HostController).
   gint64 expected_beam_exit_until_us_ = 0;
   bool quit_initiated_ = false;
+  bool restart_requested_ = false;
   int beam_restart_attempts_ = 0;
   int startup_failures_ = 0;
   guint restart_timer_id_ = 0;
+  guint restart_kill_timer_id_ = 0;
+  guint disconnect_watchdog_timer_id_ = 0;
   guint liveness_timer_id_ = 0;
   guint beam_watch_id_ = 0;
   static constexpr guint kLivenessIntervalMs = 1000;
   static constexpr gint64 kPrepareQuitWindowUs = 3 * G_TIME_SPAN_SECOND;
+  static constexpr guint kDefaultRestartGraceMs = 500;
+  static constexpr guint kMaxRestartGraceMs = 5000;
+  static constexpr guint kDisconnectWatchdogMs = 3000;
 };

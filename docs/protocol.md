@@ -350,6 +350,7 @@ inputs. AppKit dialogs run on the host main thread and block the RPC until dismi
 | `system.locale` | — | `string \| null` |
 | `system.os_description` | — | `string` |
 | `system.prepare_quit` | — | `true` (host will exit after client disconnect) |
+| `system.restart` | `grace_ms?` (default `500`, max `5000`) | `true` (resets UI, force-kills BEAM tree after `grace_ms`, respawns with 0 backoff) or `false` unless host owns BEAM in `reconnect` mode |
 | `system.set_permission_policy` | `origin`, `camera`/`microphone`: `"allow"|"deny"|"ask"` | `true` |
 
 Events: `event.notification.click`, `event.notification.dismiss`,

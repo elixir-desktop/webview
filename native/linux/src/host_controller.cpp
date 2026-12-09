@@ -156,19 +156,15 @@ HostController::HostController(HostConfig config) : config_(std::move(config)) {
 
 HostController::~HostController() {
   quit_initiated_ = true;
+  restart_requested_ = false;
   stop_liveness_timer();
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
   if (restart_timer_id_ != 0) {
     g_source_remove(restart_timer_id_);
     restart_timer_id_ = 0;
   }
-  if (beam_watch_id_ != 0) {
-    g_source_remove(beam_watch_id_);
-    beam_watch_id_ = 0;
-  }
-  if (beam_pid_ > 0) {
-    kill(beam_pid_, SIGTERM);
-    beam_pid_ = 0;
-  }
+  terminate_beam_tree(false);
   for (auto& [_, note] : notifications_) {
     if (note) cleanup_notification_entry(*note);
   }
@@ -252,16 +248,83 @@ bool HostController::start() {
 }
 
 void HostController::client_disconnected() {
+  bool was_initialized = initialized_;
   reset_session();
   // BEAM-first/dev (`--edw-no-beam`): exit with the Elixir client.
   if (config_.lifetime == Lifetime::Coupled || config_.no_beam) {
     quit_initiated_ = true;
-    if (beam_pid_ > 0) {
-      kill(beam_pid_, SIGTERM);
-      beam_pid_ = 0;
-    }
+    stop_restart_kill_timer();
+    stop_disconnect_watchdog();
+    terminate_beam_tree(false);
     exit(0);
   }
+  if (was_initialized && !quit_initiated_ && !clean_exit_expected() && !restart_requested_ &&
+      config_.restart_beam && beam_child_alive()) {
+    stop_disconnect_watchdog();
+    disconnect_watchdog_timer_id_ = g_timeout_add(
+        kDisconnectWatchdogMs,
+        +[](gpointer user_data) -> gboolean {
+          auto* self = static_cast<HostController*>(user_data);
+          self->disconnect_watchdog_timer_id_ = 0;
+          if (!self->initialized_ && !self->quit_initiated_ && !self->clean_exit_expected() &&
+              self->config_.restart_beam && self->beam_child_alive()) {
+            fprintf(stderr, "edw: BEAM disconnected and did not exit or reconnect; forcing restart\n");
+            self->force_restart_beam();
+          }
+          return G_SOURCE_REMOVE;
+        },
+        this);
+  }
+}
+
+void HostController::terminate_beam_tree(bool force) {
+  if (beam_watch_id_ != 0) {
+    g_source_remove(beam_watch_id_);
+    beam_watch_id_ = 0;
+  }
+  if (beam_pid_ > 0) {
+    int sig = force ? SIGKILL : SIGTERM;
+    // Negative pid targets the entire process group created via setpgid(0, 0).
+    if (kill(-beam_pid_, sig) != 0) {
+      kill(beam_pid_, sig);
+    }
+    int status = 0;
+    if (force) {
+      waitpid(beam_pid_, &status, 0);
+    } else {
+      waitpid(beam_pid_, &status, WNOHANG);
+    }
+    beam_pid_ = 0;
+  }
+}
+
+void HostController::stop_restart_kill_timer() {
+  if (restart_kill_timer_id_ == 0) return;
+  g_source_remove(restart_kill_timer_id_);
+  restart_kill_timer_id_ = 0;
+}
+
+void HostController::stop_disconnect_watchdog() {
+  if (disconnect_watchdog_timer_id_ == 0) return;
+  g_source_remove(disconnect_watchdog_timer_id_);
+  disconnect_watchdog_timer_id_ = 0;
+}
+
+void HostController::force_restart_beam() {
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
+  stop_liveness_timer();
+  if (restart_timer_id_ != 0) {
+    g_source_remove(restart_timer_id_);
+    restart_timer_id_ = 0;
+  }
+  restart_requested_ = false;
+  quit_initiated_ = false;
+  expected_beam_exit_until_us_ = 0;
+  terminate_beam_tree(true);
+  reset_session();
+  if (!config_.beam_enabled || config_.no_beam) return;
+  spawn_beam(false);
 }
 
 void HostController::reset_session() {
@@ -357,10 +420,13 @@ void HostController::spawn_beam(bool pass_launch_args) {
 
   GError* err = nullptr;
   // DO_NOT_REAP_CHILD is required so g_child_watch_add can observe the exit.
+  // setpgid(0, 0) puts BEAM and its port children in one process group so
+  // terminate_beam_tree() can clean up the entire subtree atomically.
   auto spawn_flags =
       static_cast<GSpawnFlags>(G_SPAWN_DEFAULT | G_SPAWN_DO_NOT_REAP_CHILD);
-  if (!g_spawn_async(wd.c_str(), argv.data(), envp.data(), spawn_flags, nullptr, nullptr,
-                     &beam_pid_, &err)) {
+  if (!g_spawn_async(
+          wd.c_str(), argv.data(), envp.data(), spawn_flags,
+          +[](gpointer) -> void { setpgid(0, 0); }, nullptr, &beam_pid_, &err)) {
     fprintf(stderr, "edw: failed to spawn beam: %s\n", err ? err->message : "unknown");
     if (err) g_error_free(err);
     beam_pid_ = 0;
@@ -414,6 +480,8 @@ void HostController::mark_prepare_quit_window() {
 
 void HostController::exit_host_clean() {
   stop_liveness_timer();
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
   if (restart_timer_id_ != 0) {
     g_source_remove(restart_timer_id_);
     restart_timer_id_ = 0;
@@ -479,8 +547,12 @@ void HostController::beam_did_exit() {
   if (beam_child_alive()) return;
   bool was_initialized = initialized_;
   bool clean = quit_initiated_ || clean_exit_expected();
+  bool intentional_restart = restart_requested_;
+  restart_requested_ = false;
   expected_beam_exit_until_us_ = 0;
   stop_liveness_timer();
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
   if (beam_watch_id_ != 0) {
     g_source_remove(beam_watch_id_);
     beam_watch_id_ = 0;
@@ -488,6 +560,10 @@ void HostController::beam_did_exit() {
     // reused safely by the next spawn.
     int status = 0;
     waitpid(beam_pid_, &status, WNOHANG);
+  }
+  // Clean up any lingering grandchildren in the BEAM process group.
+  if (beam_pid_ > 0) {
+    kill(-beam_pid_, SIGKILL);
   }
   beam_pid_ = 0;
   reset_session();
@@ -497,6 +573,11 @@ void HostController::beam_did_exit() {
   }
   if (clean) {
     exit_host_clean();
+    return;
+  }
+  if (intentional_restart) {
+    if (!config_.beam_enabled || config_.no_beam) return;
+    spawn_beam(false);
     return;
   }
   if (!config_.restart_beam) return;
@@ -1469,6 +1550,7 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
   JsonObject* p = params_obj(params);
 
   if (method == "initialize") {
+    stop_disconnect_watchdog();
     reset_session();
     initialized_ = true;
     beam_restart_attempts_ = 0;
@@ -1683,8 +1765,58 @@ JsonNode* HostController::dispatch(const std::string& method, JsonNode* params) 
   if (method == "system.prepare_quit") {
     // Elixir signals a clean shutdown. Open a short window so the next BEAM
     // exit does not respawn; the host then exits itself.
+    stop_restart_kill_timer();
+    stop_disconnect_watchdog();
+    restart_requested_ = false;
     quit_initiated_ = true;
     mark_prepare_quit_window();
+    return jsonutil::bool_node(true);
+  }
+  if (method == "system.restart") {
+    if (config_.lifetime != Lifetime::Reconnect || !config_.beam_enabled || config_.no_beam ||
+        beam_pid_ <= 0) {
+      return jsonutil::bool_node(false);
+    }
+    gint64 raw_grace = jsonutil::object_get_int(p, "grace_ms").value_or(kDefaultRestartGraceMs);
+    if (raw_grace < 0) raw_grace = 0;
+    if (raw_grace > static_cast<gint64>(kMaxRestartGraceMs)) {
+      raw_grace = static_cast<gint64>(kMaxRestartGraceMs);
+    }
+    guint grace_ms = static_cast<guint>(raw_grace);
+    quit_initiated_ = false;
+    expected_beam_exit_until_us_ = 0;
+    restart_requested_ = true;
+    stop_disconnect_watchdog();
+    stop_restart_kill_timer();
+    if (restart_timer_id_ != 0) {
+      g_source_remove(restart_timer_id_);
+      restart_timer_id_ = 0;
+    }
+    reset_session();
+    if (grace_ms == 0) {
+      restart_kill_timer_id_ = g_idle_add(
+          +[](gpointer data) -> gboolean {
+            auto* self = static_cast<HostController*>(data);
+            self->restart_kill_timer_id_ = 0;
+            if (self->restart_requested_) {
+              self->force_restart_beam();
+            }
+            return G_SOURCE_REMOVE;
+          },
+          this);
+    } else {
+      restart_kill_timer_id_ = g_timeout_add(
+          grace_ms,
+          +[](gpointer data) -> gboolean {
+            auto* self = static_cast<HostController*>(data);
+            self->restart_kill_timer_id_ = 0;
+            if (self->restart_requested_) {
+              self->force_restart_beam();
+            }
+            return G_SOURCE_REMOVE;
+          },
+          this);
+    }
     return jsonutil::bool_node(true);
   }
   if (method == "system.set_permission_policy") {
