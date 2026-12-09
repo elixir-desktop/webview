@@ -137,6 +137,25 @@ defmodule DesktopWebview.Backend do
     :ok
   end
 
+  @doc """
+  Asks the native host to restart the BEAM child cleanly with a short
+  force-kill deadline (`grace_ms`, default 500 ms) and zero respawn backoff.
+
+  Returns `:ok` when the host accepted the restart request, or `:unsupported`
+  when Transport is not running or an older host does not implement
+  `system.restart`.
+  """
+  def request_restart(grace_ms \\ 500) when is_integer(grace_ms) and grace_ms >= 0 do
+    if Process.whereis(Transport) do
+      case Transport.call("system.restart", %{"grace_ms" => grace_ms}, 2_000) do
+        {:ok, true} -> :ok
+        _ -> :unsupported
+      end
+    else
+      :unsupported
+    end
+  end
+
   # —— Window ——
 
   @impl true

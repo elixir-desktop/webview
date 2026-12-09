@@ -62,17 +62,15 @@ HostController::HostController(HostConfig config) : config_(std::move(config)) {
 
 HostController::~HostController() {
   quit_initiated_ = true;
+  restart_requested_ = false;
   stop_liveness_timer();
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
   if (respawn_timer_id_) {
     KillTimer(hwnd_, respawn_timer_id_);
     respawn_timer_id_ = 0;
   }
-  clear_beam_watch();
-  if (beam_process_) {
-    TerminateProcess(beam_process_, 0);
-    CloseHandle(beam_process_);
-    beam_process_ = nullptr;
-  }
+  terminate_beam_tree();
   for (auto& [_, tray] : trays_) {
     if (tray.registered) Shell_NotifyIconW(NIM_DELETE, &tray.nid);
   }
@@ -203,11 +201,28 @@ LRESULT HostController::on_host_message(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     }
     return 0;
   }
+  if (msg == WM_EDW_FORCE_RESTART) {
+    force_restart_beam();
+    return 0;
+  }
   if (msg == WM_TIMER && wParam == kRespawnTimerId) {
     KillTimer(hwnd, kRespawnTimerId);
     respawn_timer_id_ = 0;
     if (config_.beam_enabled && !config_.no_beam) {
       spawn_beam();
+    }
+    return 0;
+  }
+  if (msg == WM_TIMER && wParam == kRestartKillTimerId) {
+    force_restart_beam();
+    return 0;
+  }
+  if (msg == WM_TIMER && wParam == kDisconnectWatchdogTimerId) {
+    stop_disconnect_watchdog();
+    if (!initialized_ && !quit_initiated_ && !clean_exit_expected() && config_.restart_beam &&
+        beam_child_alive()) {
+      fprintf(stderr, "edw: BEAM disconnected and did not exit or reconnect; forcing restart\n");
+      force_restart_beam();
     }
     return 0;
   }
@@ -257,17 +272,74 @@ bool HostController::on_menu_command(UINT cmd) {
 }
 
 void HostController::client_disconnected() {
+  bool was_initialized = initialized_;
   reset_session();
   if (config_.lifetime == Lifetime::Coupled || config_.no_beam) {
     quit_initiated_ = true;
-    clear_beam_watch();
-    if (beam_process_) {
-      TerminateProcess(beam_process_, 0);
-      CloseHandle(beam_process_);
-      beam_process_ = nullptr;
-    }
+    stop_restart_kill_timer();
+    stop_disconnect_watchdog();
+    terminate_beam_tree();
     ExitProcess(0);
   }
+  // If an initialized BEAM drops the RPC socket without quitting or exiting
+  // (e.g. stuck in legacy :init.restart()), show the splash immediately and
+  // force-restart the process tree if it does not recover within the watchdog.
+  if (was_initialized && !quit_initiated_ && !clean_exit_expected() && !restart_requested_ &&
+      config_.restart_beam && beam_child_alive()) {
+    set_splash_status(L"Restarting");
+    stop_disconnect_watchdog();
+    if (hwnd_) {
+      disconnect_watchdog_timer_id_ =
+          SetTimer(hwnd_, kDisconnectWatchdogTimerId, kDisconnectWatchdogMs, nullptr);
+    }
+  }
+}
+
+void HostController::terminate_beam_tree() {
+  clear_beam_watch();
+  if (beam_job_) {
+    TerminateJobObject(beam_job_, 0);
+    CloseHandle(beam_job_);
+    beam_job_ = nullptr;
+  }
+  if (beam_process_) {
+    if (WaitForSingleObject(beam_process_, 500) != WAIT_OBJECT_0) {
+      TerminateProcess(beam_process_, 0);
+      WaitForSingleObject(beam_process_, 500);
+    }
+    CloseHandle(beam_process_);
+    beam_process_ = nullptr;
+  }
+}
+
+void HostController::stop_restart_kill_timer() {
+  if (!restart_kill_timer_id_) return;
+  if (hwnd_) KillTimer(hwnd_, restart_kill_timer_id_);
+  restart_kill_timer_id_ = 0;
+}
+
+void HostController::stop_disconnect_watchdog() {
+  if (!disconnect_watchdog_timer_id_) return;
+  if (hwnd_) KillTimer(hwnd_, disconnect_watchdog_timer_id_);
+  disconnect_watchdog_timer_id_ = 0;
+}
+
+void HostController::force_restart_beam() {
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
+  stop_liveness_timer();
+  if (respawn_timer_id_) {
+    if (hwnd_) KillTimer(hwnd_, respawn_timer_id_);
+    respawn_timer_id_ = 0;
+  }
+  restart_requested_ = false;
+  quit_initiated_ = false;
+  expected_beam_exit_until_ = 0;
+  terminate_beam_tree();
+  reset_session();
+  if (!config_.beam_enabled || config_.no_beam) return;
+  set_splash_status(L"Restarting");
+  spawn_beam();
 }
 
 void HostController::clear_beam_watch() {
@@ -314,6 +386,8 @@ void HostController::mark_prepare_quit_window() {
 void HostController::exit_host_clean() {
   dismiss_splash();
   stop_liveness_timer();
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
   if (respawn_timer_id_) {
     KillTimer(hwnd_, respawn_timer_id_);
     respawn_timer_id_ = 0;
@@ -374,11 +448,15 @@ void HostController::beam_did_exit() {
   if (WaitForSingleObject(beam_process_, 0) != WAIT_OBJECT_0) return;
   bool was_initialized = initialized_;
   bool clean = quit_initiated_ || clean_exit_expected();
+  bool intentional_restart = restart_requested_;
+  restart_requested_ = false;
   expected_beam_exit_until_ = 0;
   stop_liveness_timer();
-  clear_beam_watch();
-  CloseHandle(beam_process_);
-  beam_process_ = nullptr;
+  stop_restart_kill_timer();
+  stop_disconnect_watchdog();
+  // Terminate the Job Object too so any orphaned grandchildren (e.g.
+  // inotifywait.exe or erl.exe outliving cmd.exe) cannot linger and hold locks.
+  terminate_beam_tree();
   reset_session();
   if (respawn_timer_id_) {
     KillTimer(hwnd_, respawn_timer_id_);
@@ -386,6 +464,12 @@ void HostController::beam_did_exit() {
   }
   if (clean) {
     exit_host_clean();
+    return;
+  }
+  if (intentional_restart) {
+    if (!config_.beam_enabled || config_.no_beam) return;
+    set_splash_status(L"Restarting");
+    spawn_beam();
     return;
   }
   if (!config_.restart_beam) return;
@@ -588,18 +672,33 @@ void HostController::spawn_beam() {
   std::vector<wchar_t> mutable_cmd(wcmd.begin(), wcmd.end());
   mutable_cmd.push_back(L'\0');
 
-  clear_beam_watch();
-  if (beam_process_) {
-    CloseHandle(beam_process_);
-    beam_process_ = nullptr;
+  terminate_beam_tree();
+
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  if (job) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+      CloseHandle(job);
+      job = nullptr;
+    }
   }
 
-  DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE;
+  DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE | CREATE_SUSPENDED;
   if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, flags, env_block.data(),
                       wwd.c_str(), &si, &pi)) {
+    if (job) CloseHandle(job);
     fprintf(stderr, "edw: failed to spawn beam (%lu): %s\n", GetLastError(), cmdline.c_str());
     return;
   }
+  if (job) {
+    if (AssignProcessToJobObject(job, pi.hProcess)) {
+      beam_job_ = job;
+    } else {
+      CloseHandle(job);
+    }
+  }
+  ResumeThread(pi.hThread);
   CloseHandle(pi.hThread);
   beam_process_ = pi.hProcess;
   forwarded_launch_args_ = true;
@@ -1007,6 +1106,7 @@ jsonutil::Json HostController::dispatch(const std::string& method, const jsonuti
   const jsonutil::Json& p = params.is_object() ? params : jsonutil::Json::object();
 
   if (method == "initialize") {
+    stop_disconnect_watchdog();
     initialized_ = true;
     beam_restart_attempts_ = 0;
     startup_failures_ = 0;
@@ -1202,8 +1302,40 @@ jsonutil::Json HostController::dispatch(const std::string& method, const jsonuti
   if (method == "system.prepare_quit") {
     // Elixir is about to exit intentionally. Open a short clean-exit window so
     // the forthcoming BEAM exit does not respawn; the host then exits itself.
+    stop_restart_kill_timer();
+    stop_disconnect_watchdog();
+    restart_requested_ = false;
     quit_initiated_ = true;
     mark_prepare_quit_window();
+    return true;
+  }
+
+  if (method == "system.restart") {
+    if (!config_.beam_enabled || config_.no_beam || !beam_process_) {
+      return false;
+    }
+    int64_t raw_grace = jsonutil::get_int(p, "grace_ms").value_or(kDefaultRestartGraceMs);
+    if (raw_grace < 0) raw_grace = 0;
+    if (raw_grace > static_cast<int64_t>(kMaxRestartGraceMs)) {
+      raw_grace = static_cast<int64_t>(kMaxRestartGraceMs);
+    }
+    UINT grace_ms = static_cast<UINT>(raw_grace);
+    quit_initiated_ = false;
+    expected_beam_exit_until_ = 0;
+    restart_requested_ = true;
+    stop_disconnect_watchdog();
+    stop_restart_kill_timer();
+    if (respawn_timer_id_) {
+      if (hwnd_) KillTimer(hwnd_, respawn_timer_id_);
+      respawn_timer_id_ = 0;
+    }
+    reset_session();
+    set_splash_status(L"Restarting");
+    if (grace_ms == 0) {
+      PostMessageW(hwnd_, WM_EDW_FORCE_RESTART, 0, 0);
+    } else if (hwnd_) {
+      restart_kill_timer_id_ = SetTimer(hwnd_, kRestartKillTimerId, grace_ms, nullptr);
+    }
     return true;
   }
 

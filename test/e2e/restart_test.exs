@@ -176,6 +176,102 @@ defmodule DesktopWebview.E2E.RestartTest do
     assert BeamFixture.count_lines(Path.join(root, "starts.log")) == before
   end
 
+  test "system.restart force-kills a hung BEAM tree after grace_ms and respawns immediately" do
+    root = BeamFixture.tmp_dir("edw-system-restart-hung")
+
+    fx =
+      BeamFixture.write_restart_fixture!(root,
+        stay_up: true,
+        lifetime_ini: """
+        restart_backoff_ms = 5000
+        recovery_after = 1
+        recovery_script = #{root}/recovery.exs
+        """
+      )
+
+    {:ok, launcher} =
+      Launcher.start(
+        no_beam: false,
+        test_rpc: false,
+        extra_args: ["--edw-config=#{fx.ini}"]
+      )
+
+    on_exit(fn ->
+      stop_host(launcher)
+      kill_fixture_children(root)
+      File.rm_rf(root)
+    end)
+
+    assert BeamFixture.wait_until(fn ->
+             BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
+           end)
+
+    BeamFixture.attach_transport!(launcher.listen_port)
+    before = BeamFixture.count_lines(Path.join(root, "starts.log"))
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 150})
+
+    # Must force-kill the hung child after ~150 ms and respawn immediately
+    # (well below the 5000 ms crash backoff) without triggering recovery.
+    assert BeamFixture.wait_until(
+             fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) > before end,
+             3_000
+           ),
+           "expected fast host-driven restart; starts=#{inspect(File.read(Path.join(root, "starts.log")))}"
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert elapsed < 3_000, "expected restart under 3000ms (no 5s backoff), got #{elapsed}ms"
+    refute File.exists?(Path.join(root, "recovered"))
+    assert host_alive?(launcher)
+  end
+
+  test "system.restart respawns immediately when BEAM exits within grace_ms" do
+    root = BeamFixture.tmp_dir("edw-system-restart-fast")
+
+    fx =
+      BeamFixture.write_restart_fixture!(root,
+        stay_up: true,
+        lifetime_ini: """
+        restart_backoff_ms = 5000
+        """
+      )
+
+    {:ok, launcher} =
+      Launcher.start(
+        no_beam: false,
+        test_rpc: false,
+        extra_args: ["--edw-config=#{fx.ini}"]
+      )
+
+    on_exit(fn ->
+      stop_host(launcher)
+      kill_fixture_children(root)
+      File.rm_rf(root)
+    end)
+
+    assert BeamFixture.wait_until(fn ->
+             BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
+           end)
+
+    BeamFixture.attach_transport!(launcher.listen_port)
+    before = BeamFixture.count_lines(Path.join(root, "starts.log"))
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 3_000})
+    BeamFixture.kill_direct_children!(launcher.os_pid)
+
+    assert BeamFixture.wait_until(
+             fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) > before end,
+             2_500
+           ),
+           "expected immediate respawn upon BEAM exit; starts=#{inspect(File.read(Path.join(root, "starts.log")))}"
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert elapsed < 2_500, "expected respawn well before grace_ms/backoff, got #{elapsed}ms"
+    assert host_alive?(launcher)
+  end
+
   defp host_alive?(%{os_pid: os_pid}) when is_integer(os_pid) do
     case :os.type() do
       {:win32, _} ->

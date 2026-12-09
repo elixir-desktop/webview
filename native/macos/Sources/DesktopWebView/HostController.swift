@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import Foundation
 import UserNotifications
 import WebKit
@@ -27,6 +28,8 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     private var appleMenuItem: NSMenuItem?
     /// True after the user/OS asked to quit; BEAM is expected to shut down next.
     private(set) var quitRequested = false
+    /// True after `system.restart`; BEAM exit respawns immediately without backoff.
+    private var restartRequested = false
     /// When true, `applicationShouldTerminate` may finish tearing down the host.
     private(set) var readyToTerminate = false
     /// Set by `system.prepare_quit` so a BEAM exit during this window is
@@ -38,6 +41,10 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     private var startupFailures: Int = 0
     /// Pending restart timer; cancelled if the host quits before it fires.
     private var restartTimer: DispatchSourceTimer? = nil
+    /// Force-kill deadline timer for `system.restart`.
+    private var restartKillTimer: DispatchSourceTimer? = nil
+    /// Watchdog timer if an initialized BEAM disconnects without exiting.
+    private var disconnectWatchdogTimer: DispatchSourceTimer? = nil
     /// Periodic check that the BEAM child is still alive.
     private var livenessTimer: DispatchSourceTimer? = nil
     /// When true, `applicationShouldTerminate` cancels so last-window teardown
@@ -45,6 +52,9 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     var suppressTerminate = false
     private let prepareQuitWindowSeconds: TimeInterval = 3.0
     private let livenessIntervalSeconds: TimeInterval = 1.0
+    private let defaultRestartGraceMs: Int = 500
+    private let maxRestartGraceMs: Int = 5_000
+    private let disconnectWatchdogMs: Int = 3_000
 
     init(config: HostConfig) {
         self.config = config
@@ -165,6 +175,7 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func clientDisconnected() {
+        let wasInitialized = initialized
         resetSession()
         // BEAM-first/dev (`--edw-no-beam`): the Elixir node owns the host. When it
         // disconnects the UI must go away — reconnect only makes sense when the
@@ -172,6 +183,22 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
         if quitRequested || config.lifetime == .coupled || config.noBeam {
             finishQuit()
             return
+        }
+        if wasInitialized && !cleanExitExpected() && !restartRequested && config.restartBeam && beamChildAlive() {
+            stopDisconnectWatchdog()
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(disconnectWatchdogMs))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.disconnectWatchdogTimer = nil
+                if !self.initialized && !self.quitRequested && !self.cleanExitExpected() &&
+                    self.config.restartBeam && self.beamChildAlive() {
+                    fputs("edw: BEAM disconnected and did not exit or reconnect; forcing restart\n", stderr)
+                    self.forceRestartBeam()
+                }
+            }
+            disconnectWatchdogTimer = timer
+            timer.resume()
         }
     }
 
@@ -228,14 +255,54 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
         // is not cancelled when clean BEAM exit finishes the host.
         suppressTerminate = false
         readyToTerminate = true
+        restartRequested = false
         restartTimer?.cancel()
         restartTimer = nil
+        stopRestartKillTimer()
+        stopDisconnectWatchdog()
         stopLivenessTimer()
         // Force the host-kills-BEAM path into the "do not respawn" branch.
         expectedBeamExitUntil = Date().addingTimeInterval(3.0)
         beamProcess?.terminate()
         NSApp.reply(toApplicationShouldTerminate: true)
         NSApp.terminate(nil)
+    }
+
+    private func stopRestartKillTimer() {
+        restartKillTimer?.cancel()
+        restartKillTimer = nil
+    }
+
+    private func stopDisconnectWatchdog() {
+        disconnectWatchdogTimer?.cancel()
+        disconnectWatchdogTimer = nil
+    }
+
+    private func terminateBeamProcessForcefully() {
+        guard let proc = beamProcess else { return }
+        proc.terminationHandler = nil
+        let pid = proc.processIdentifier
+        if proc.isRunning && pid > 0 {
+            kill(pid, SIGKILL)
+            proc.waitUntilExit()
+        }
+        beamProcess = nil
+    }
+
+    private func forceRestartBeam() {
+        stopRestartKillTimer()
+        stopDisconnectWatchdog()
+        stopLivenessTimer()
+        restartTimer?.cancel()
+        restartTimer = nil
+        restartRequested = false
+        quitRequested = false
+        expectedBeamExitUntil = nil
+        terminateBeamProcessForcefully()
+        resetSession()
+        if config.beamEnabled && !config.noBeam {
+            spawnBeam()
+        }
     }
 
     func nextId(_ prefix: String) -> String {
@@ -351,8 +418,12 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
         if proc.isRunning { return }
         let wasInitialized = initialized
         let clean = quitRequested || cleanExitExpected()
+        let intentionalRestart = restartRequested
+        restartRequested = false
         expectedBeamExitUntil = nil
         stopLivenessTimer()
+        stopRestartKillTimer()
+        stopDisconnectWatchdog()
         resetSession()
         beamProcess = nil
         restartTimer?.cancel()
@@ -361,6 +432,12 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
             // Exit immediately so AppKit terminate/suppressTerminate cannot
             // leave a single-instance host alive after prepare_quit.
             exit(0)
+        }
+        if intentionalRestart {
+            if config.beamEnabled && !config.noBeam {
+                spawnBeam()
+            }
+            return
         }
         if !config.restartBeam {
             return
@@ -482,6 +559,7 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
     private func dispatch(_ method: String, params: JSONValue?) throws -> JSONValue {
         switch method {
         case "initialize":
+            stopDisconnectWatchdog()
             resetSession()
             initialized = true
             beamRestartAttempts = 0
@@ -633,8 +711,39 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
         case "system.prepare_quit":
             // Elixir is about to halt. Open a short clean-exit window; do not
             // permanently disable respawn if BEAM somehow keeps running.
+            stopRestartKillTimer()
+            stopDisconnectWatchdog()
+            restartRequested = false
             quitRequested = true
             markPrepareQuitWindow()
+            return .bool(true)
+        case "system.restart":
+            guard config.beamEnabled && !config.noBeam && beamProcess != nil else {
+                return .bool(false)
+            }
+            let rawGrace = params?["grace_ms"]?.intValue ?? defaultRestartGraceMs
+            let graceMs = max(0, min(rawGrace, maxRestartGraceMs))
+            quitRequested = false
+            expectedBeamExitUntil = nil
+            restartRequested = true
+            stopDisconnectWatchdog()
+            stopRestartKillTimer()
+            restartTimer?.cancel()
+            restartTimer = nil
+            resetSession()
+            if graceMs == 0 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.forceRestartBeam()
+                }
+            } else {
+                let timer = DispatchSource.makeTimerSource(queue: .main)
+                timer.schedule(deadline: .now() + .milliseconds(graceMs))
+                timer.setEventHandler { [weak self] in
+                    self?.forceRestartBeam()
+                }
+                restartKillTimer = timer
+                timer.resume()
+            }
             return .bool(true)
         case "system.set_permission_policy":
             guard let origin = params?["origin"]?.stringValue else { throw HostError(-32602, "origin") }
