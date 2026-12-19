@@ -123,6 +123,9 @@ section disagree, **fix the host** and keep this section as the contract.
 ### Window close policy
 
 - User/OS attempt to close a window MUST be **vetoed** by the native layer.
+- `window.open` defaults `hidden` to `false` (shows the window immediately). When
+  `hidden` is `true`, hosts MUST create the window without showing it
+  (`window.shown` returns `false`) until `window.show` or `window.raise` is called.
 - Host emits `event.window.close_requested` with `window_id`.
 - Host does **not** destroy the window until Elixir calls `window.close` /
   `window.destroy` (or the process exits).
@@ -271,7 +274,7 @@ Result:
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `window.open` | `title`, `width`, `height`, `min_width?`, `min_height?`, `icon_id?` | `{window_id, webview_id}` |
+| `window.open` | `title`, `width`, `height`, `min_width?`, `min_height?`, `icon_id?`, `hidden?` | `{window_id, webview_id}` |
 | `window.close` | `window_id` | `true` |
 | `window.show` | `window_id`, `show?` | `true` |
 | `window.hide` | `window_id` | `true` |
