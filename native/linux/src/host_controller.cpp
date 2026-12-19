@@ -892,7 +892,8 @@ JsonNode* HostController::window_open(JsonObject* params) {
     auto it = icons_.find(*icon_id);
     if (it != icons_.end()) win->set_icon(it->second.pixbuf);
   }
-  win->show();
+  bool hidden = jsonutil::object_get_bool(params, "hidden").value_or(false);
+  if (!hidden) win->show();
   webviews_[webview_id] = window_id;
   windows_[window_id] = std::move(win);
 

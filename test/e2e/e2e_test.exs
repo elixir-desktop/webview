@@ -98,6 +98,33 @@ defmodule DesktopWebview.E2ETest do
     assert {:ok, true} = Transport.call("window.destroy", %{"window_id" => wid})
   end
 
+  test "window open with hidden: true stays hidden until content_show loads url" do
+    assert {:ok, %{"window_id" => wid, "webview_id" => vid}} =
+             Transport.call("window.open", %{
+               "title" => "Hidden",
+               "width" => 640,
+               "height" => 480,
+               "hidden" => true
+             })
+
+    assert {:ok, false} = Transport.call("window.shown", %{"window_id" => wid})
+
+    url = fixture_url("media.html")
+    assert :ok = DesktopWebview.Backend.content_show(vid, wid, url, true)
+
+    assert :ok =
+             wait_until(fn ->
+               Transport.call("window.shown", %{"window_id" => wid}) == {:ok, true}
+             end)
+
+    assert :ok =
+             wait_until(fn ->
+               Transport.call("webview.current_url", %{"webview_id" => vid}) == {:ok, url}
+             end)
+
+    assert {:ok, true} = Transport.call("window.destroy", %{"window_id" => wid})
+  end
+
   test "HTML file input fixture exposes chooser semantics" do
     assert {:ok, %{"window_id" => wid, "webview_id" => vid}} =
              Transport.call("window.open", %{
@@ -473,6 +500,18 @@ defmodule DesktopWebview.E2ETest do
   defp fixture_url(filename) do
     html = File.read!(Path.expand("test/fixtures/#{filename}"))
     "data:text/html;base64," <> Base.encode64(html)
+  end
+
+  defp wait_until(fun, attempts \\ 30)
+  defp wait_until(_fun, 0), do: :error
+
+  defp wait_until(fun, attempts) do
+    if fun.() do
+      :ok
+    else
+      Process.sleep(100)
+      wait_until(fun, attempts - 1)
+    end
   end
 
   defp wait_for_file_input(webview_id, attempts \\ 30)

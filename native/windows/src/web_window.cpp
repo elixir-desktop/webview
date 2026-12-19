@@ -325,7 +325,9 @@ void WebWindow::set_min_size(int width, int height) {
 }
 
 void WebWindow::show() {
-  if (hwnd_) ShowWindow(hwnd_, SW_SHOW);
+  if (!hwnd_) return;
+  ShowWindow(hwnd_, SW_SHOW);
+  resize_webview();
 }
 
 void WebWindow::hide() {
@@ -335,6 +337,7 @@ void WebWindow::hide() {
 void WebWindow::raise() {
   if (!hwnd_) return;
   ShowWindow(hwnd_, SW_SHOW);
+  resize_webview();
   SetForegroundWindow(hwnd_);
 }
 

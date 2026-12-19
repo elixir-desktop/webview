@@ -910,7 +910,8 @@ jsonutil::Json HostController::window_open(const jsonutil::Json& params) {
     auto mh = jsonutil::get_int(params, "min_height").value_or(0);
     win->set_min_size(static_cast<int>(*mw), static_cast<int>(mh));
   }
-  win->show();
+  bool hidden = jsonutil::get_bool(params, "hidden").value_or(false);
+  if (!hidden) win->show();
   webviews_[webview_id] = window_id;
   windows_[window_id] = std::move(win);
   dismiss_splash();

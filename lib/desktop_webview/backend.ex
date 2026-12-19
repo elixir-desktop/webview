@@ -182,6 +182,13 @@ defmodule DesktopWebview.Backend do
         _ -> params
       end
 
+    params =
+      if Keyword.get(opts, :hidden, false) do
+        Map.put(params, "hidden", true)
+      else
+        params
+      end
+
     case Transport.call("window.open", params) do
       {:ok, %{"window_id" => wid, "webview_id" => vid}} ->
         Process.put({:edw_webview, wid}, vid)
@@ -354,9 +361,14 @@ defmodule DesktopWebview.Backend do
   def content_show(nil, _frame, url, _), do: open_external_url(url)
 
   def content_show(webview, frame, url, only_open) do
-    # `only_open` is true for `Desktop.Window.show(pid)` (no URL arg). Raising an
-    # already-loaded window must not re-navigate — that remounts LiveView / WebRTC.
-    if url && !only_open, do: load_url(webview, frame, url)
+    # `only_open` is true for `Desktop.Window.show(pid)` (no URL arg) when a URL
+    # was already loaded. Raising an already-loaded window must not re-navigate
+    # (that remounts LiveView / WebRTC), but if the webview has never loaded any
+    # URL yet we must still load `url` so it does not appear blank.
+    if url && (!only_open || current_url(webview, nil) in [nil, "", "about:blank"]) do
+      load_url(webview, frame, url)
+    end
+
     show(frame, show: true)
     raise_window(frame)
     :ok

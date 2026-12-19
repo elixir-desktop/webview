@@ -961,9 +961,10 @@ final class HostController: NSObject, UNUserNotificationCenterDelegate {
         if let iconId = params?["icon_id"]?.stringValue, let img = icons[iconId] {
             NSApp.applicationIconImage = img
         }
+        let hidden = params?["hidden"]?.boolValue ?? false
         windows[windowId] = ctrl
         webviews[webviewId] = windowId
-        raiseWindow(ctrl)
+        if !hidden { raiseWindow(ctrl) }
         return .object(["window_id": .string(windowId), "webview_id": .string(webviewId)])
     }
 
