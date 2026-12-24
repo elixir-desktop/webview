@@ -9,13 +9,22 @@ namespace {
 std::string permission_type_name(WebKitPermissionRequest* request) {
   if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
     auto* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
-    // Prefer camera/microphone according to device flags.
+    // Prefer display/camera/microphone according to device flags.
+#if WEBKIT_CHECK_VERSION(2, 30, 0)
+    if (webkit_user_media_permission_is_for_display_device(um)) return "screen";
+#endif
     if (webkit_user_media_permission_is_for_video_device(um)) return "camera";
     if (webkit_user_media_permission_is_for_audio_device(um)) return "microphone";
     return "microphone";
   }
   if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) return "microphone";
   return "microphone";
+}
+
+void set_bool_setting_if_supported(WebKitSettings* settings, const char* prop, gboolean value) {
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(settings), prop)) {
+    g_object_set(settings, prop, value, nullptr);
+  }
 }
 
 // Parse scheme://host[:port] without GUri (which requires GLib >= 2.66; Ubuntu 20.04 has 2.64).
@@ -138,6 +147,10 @@ void WebWindow::create_webview() {
   // Avoid GPU/compositor crashes under Xvfb / CI.
   webkit_settings_set_hardware_acceleration_policy(settings,
                                                    WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+  // Enable WebRTC and getUserMedia for in-app calling (CallLive).
+  set_bool_setting_if_supported(settings, "enable-webrtc", TRUE);
+  set_bool_setting_if_supported(settings, "enable-media-stream", TRUE);
+  set_bool_setting_if_supported(settings, "media-playback-requires-user-gesture", FALSE);
 #ifdef EDW_GTK3
   gtk_box_pack_end(root_, GTK_WIDGET(webview_), TRUE, TRUE, 0);
   gtk_widget_show(GTK_WIDGET(webview_));

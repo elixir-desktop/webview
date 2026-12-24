@@ -357,6 +357,56 @@ defmodule DesktopWebview.E2ETest do
              )
 
     assert result == "EDW Media Fixture" or is_binary(result)
+
+    # Verify WebRTC / MediaDevices APIs are exposed on a localhost secure context
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+
+    server =
+      spawn_link(fn ->
+        case :gen_tcp.accept(listen, 5_000) do
+          {:ok, sock} ->
+            _ = :gen_tcp.recv(sock, 0, 2_000)
+            body = "<!doctype html><html><body>ok</body></html>"
+
+            resp =
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n#{body}"
+
+            :ok = :gen_tcp.send(sock, resp)
+            :gen_tcp.close(sock)
+
+          _ ->
+            :ok
+        end
+
+        :gen_tcp.close(listen)
+      end)
+
+    assert {:ok, true} =
+             Transport.call("webview.load_url", %{
+               "webview_id" => vid,
+               "url" => "http://localhost:#{port}/"
+             })
+
+    Process.sleep(500)
+
+    assert {:ok, webrtc_info} =
+             Transport.call(
+               "test.webview.eval",
+               %{
+                 "webview_id" => vid,
+                 "script" =>
+                   "JSON.stringify({secure: window.isSecureContext, rtc: typeof RTCPeerConnection, md: typeof navigator.mediaDevices, gum: typeof (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)})"
+               },
+               15_000
+             )
+
+    if Process.alive?(server), do: Process.exit(server, :normal)
+    assert webrtc_info =~ "\"secure\":true"
+    assert webrtc_info =~ "\"md\":\"object\""
+    assert webrtc_info =~ "\"gum\":\"function\""
   end
 
   test "system locale and os_description", %{platform: platform} do
