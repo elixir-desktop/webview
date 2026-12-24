@@ -319,7 +319,7 @@ defmodule DesktopWebview.E2ETest do
     assert length(trays2) == 1
   end
 
-  test "permission policy and simulate" do
+  test "permission policy and simulate", %{platform: platform} do
     assert {:ok, true} =
              Transport.call("system.set_permission_policy", %{
                "origin" => "http://127.0.0.1",
@@ -357,6 +357,92 @@ defmodule DesktopWebview.E2ETest do
              )
 
     assert result == "EDW Media Fixture" or is_binary(result)
+
+    # Verify WebRTC / MediaDevices APIs are exposed on a localhost secure context.
+    # Bind to 127.0.0.1 and use an unlinked loop so speculative/closed sockets
+    # (e.g. WebView2 on Windows) cannot crash the test process.
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+    on_exit(fn -> :gen_tcp.close(listen) end)
+
+    serve = fn serve ->
+      case :gen_tcp.accept(listen, 5_000) do
+        {:ok, sock} ->
+          _ = :gen_tcp.recv(sock, 0, 2_000)
+          body = "<!doctype html><html><body>ok</body></html>"
+
+          resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n#{body}"
+
+          _ = :gen_tcp.send(sock, resp)
+          _ = :gen_tcp.close(sock)
+          serve.(serve)
+
+        _ ->
+          :ok
+      end
+    end
+
+    server = spawn(fn -> serve.(serve) end)
+    url = "http://localhost:#{port}/"
+
+    assert {:ok, true} =
+             Transport.call("webview.load_url", %{
+               "webview_id" => vid,
+               "url" => url
+             })
+
+    wait_loaded = fn wait_loaded, attempts ->
+      case Transport.call(
+             "test.webview.eval",
+             %{
+               "webview_id" => vid,
+               "script" =>
+                 "location.href.startsWith('#{url}') && document.readyState === 'complete'"
+             },
+             15_000
+           ) do
+        {:ok, true} ->
+          :ok
+
+        _ when attempts > 0 ->
+          Process.sleep(100)
+          wait_loaded.(wait_loaded, attempts - 1)
+
+        other ->
+          flunk("Timed out waiting for #{url} to load: #{inspect(other)}")
+      end
+    end
+
+    wait_loaded.(wait_loaded, 50)
+
+    assert {:ok, webrtc_info} =
+             Transport.call(
+               "test.webview.eval",
+               %{
+                 "webview_id" => vid,
+                 "script" =>
+                   "JSON.stringify({secure: window.isSecureContext, rtc: typeof RTCPeerConnection, md: typeof navigator.mediaDevices, gum: typeof (navigator.mediaDevices && navigator.mediaDevices.getUserMedia)})"
+               },
+               15_000
+             )
+
+    if Process.alive?(server), do: Process.exit(server, :normal)
+    assert webrtc_info =~ "\"secure\":true"
+
+    if platform in ["macos", "windows"] do
+      assert webrtc_info =~ "\"rtc\":\"function\""
+      assert webrtc_info =~ "\"md\":\"object\""
+      assert webrtc_info =~ "\"gum\":\"function\""
+    else
+      # Ubuntu 20.04 WebKitGTK 4.0 omits both RTCPeerConnection and mediaDevices;
+      # Ubuntu 24.04 WebKitGTK 4.1 omits RTCPeerConnection.
+      assert webrtc_info =~ ~r/"rtc":"(function|undefined)"/
+      assert webrtc_info =~ ~r/"md":"(object|undefined)"/
+      assert webrtc_info =~ ~r/"gum":"(function|undefined)"/
+    end
   end
 
   test "system locale and os_description", %{platform: platform} do
