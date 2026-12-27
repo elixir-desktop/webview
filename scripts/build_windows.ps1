@@ -20,7 +20,8 @@ function Get-ErtsInclude {
   $elixir = Get-Command elixir -ErrorAction SilentlyContinue
   if (-not $elixir) { return $null }
   # elixir.bat + powershell -e "(...)" breaks on parentheses; use a temp script.
-  $exs = Join-Path $env:TEMP ("edw-erts-" + [guid]::NewGuid().ToString("n") + ".exs")
+  $tmpDir = [System.IO.Path]::GetFullPath($env:TEMP)
+  $exs = Join-Path $tmpDir ("edw-erts-" + [guid]::NewGuid().ToString("n") + ".exs")
   try {
     Set-Content -Path $exs -Encoding ASCII -Value @(
       'IO.write(Path.join(['
@@ -35,14 +36,15 @@ function Get-ErtsInclude {
     }
     return $path
   } finally {
-    Remove-Item $exs -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $exs -ErrorAction SilentlyContinue
   }
 }
 
 $ertsInclude = Get-ErtsInclude
 
 $cmdExe = Join-Path $env:SystemRoot "System32\cmd.exe"
-$bat = Join-Path $env:TEMP ("edw-build-" + [guid]::NewGuid().ToString("n") + ".cmd")
+$tmpDir = [System.IO.Path]::GetFullPath($env:TEMP)
+$bat = Join-Path $tmpDir ("edw-build-" + [guid]::NewGuid().ToString("n") + ".cmd")
 
 # enif_* resolve via WinDynNifCallbacks (no erl_dll.lib). shell32/ole32 for AUMID.
 $nifBlock = "echo aumid_nif: skipped (elixir/erl_nif.h not found)"
@@ -86,7 +88,7 @@ try {
   & $cmdExe /c $bat
   if ($LASTEXITCODE -ne 0) { throw "Windows host build failed with exit $LASTEXITCODE" }
 } finally {
-  Remove-Item $bat -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $bat -ErrorAction SilentlyContinue
 }
 
 if (-not $ertsInclude) {

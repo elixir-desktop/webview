@@ -140,9 +140,8 @@ HostConfig HostConfig::parse(int argc, char** argv) {
 }
 
 std::string HostConfig::resources_root() const {
-  char buf[MAX_PATH];
-  DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-  if (n > 0 && n < MAX_PATH) return dirname_of(buf);
+  auto exe = current_exe_path_utf8();
+  if (!exe.empty()) return dirname_of(exe);
   return ".";
 }
 
@@ -151,10 +150,8 @@ std::optional<std::string> HostConfig::resolve_ini_path() const {
   auto root = resources_root();
   // Prefer <exe_basename>.ini so renamed hosts (e.g. dDrive.exe → dDrive.ini)
   // pick up the packaged config; fall back to the conventional name.
-  char buf[MAX_PATH];
-  DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-  if (n > 0 && n < MAX_PATH) {
-    std::string exe = buf;
+  auto exe = current_exe_path_utf8();
+  if (!exe.empty()) {
     auto slash = exe.find_last_of("/\\");
     std::string base = (slash == std::string::npos) ? exe : exe.substr(slash + 1);
     auto dot = base.find_last_of('.');
@@ -168,10 +165,8 @@ std::optional<std::string> HostConfig::resolve_ini_path() const {
 }
 
 std::string HostConfig::exe_basename() const {
-  char buf[MAX_PATH];
-  DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH) return "DesktopWebView";
-  std::string p = buf;
+  auto p = current_exe_path_utf8();
+  if (p.empty()) return "DesktopWebView";
   auto slash = p.find_last_of("/\\");
   std::string base = (slash == std::string::npos) ? p : p.substr(slash + 1);
   auto dot = base.find_last_of('.');
@@ -187,7 +182,7 @@ std::string HostConfig::resolved_instance_id() const {
 void HostConfig::apply_ini() {
   auto path = resolve_ini_path();
   if (!path) return;
-  std::ifstream in(*path);
+  std::ifstream in(std::filesystem::path(utf8_to_wide(*path)));
   if (!in) return;
   std::ostringstream ss;
   ss << in.rdbuf();

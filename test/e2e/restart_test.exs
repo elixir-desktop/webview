@@ -361,6 +361,51 @@ defmodule DesktopWebview.E2E.RestartTest do
     assert host_alive?(launcher)
   end
 
+  test "launches beam and runs recovery from a non-ASCII directory" do
+    root = BeamFixture.tmp_dir("edw-unicode-joão")
+    on_exit(fn -> File.rm_rf(root) end)
+
+    src_bin = Binary.path()
+    copied_bin = Path.join(root, Path.basename(src_bin))
+    File.cp!(src_bin, copied_bin)
+
+    unless match?({:win32, _}, :os.type()) do
+      File.chmod!(copied_bin, 0o755)
+    end
+
+    _fx =
+      BeamFixture.write_restart_fixture!(root,
+        stay_up: true,
+        lifetime_ini: "recovery_script = #{root}/recovery.exs"
+      )
+
+    # Auto-discover DesktopWebView.ini beside the copied host without --edw-config
+    {out, status} = Launcher.oneshot(["--edw-recover"], binary: copied_bin)
+
+    assert status == 0,
+           "status=#{status} out=#{inspect(out)} calls=#{inspect(File.read(Path.join(root, "calls.log")))} eval=#{inspect(File.read(Path.join(root, "eval.log")))}"
+
+    assert File.exists?(Path.join(root, "recovered"))
+    assert BeamFixture.count_lines(Path.join(root, "eval.log")) == 1
+
+    {:ok, launcher} =
+      Launcher.start(
+        binary: copied_bin,
+        no_beam: false,
+        test_rpc: false
+      )
+
+    on_exit(fn ->
+      stop_host(launcher)
+      kill_fixture_children(root)
+    end)
+
+    assert BeamFixture.wait_until(fn ->
+             BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
+           end),
+           "expected beam start from non-ASCII dir; starts=#{inspect(File.read(Path.join(root, "starts.log")))}"
+  end
+
   defp host_alive?(%{os_pid: os_pid}) when is_integer(os_pid) do
     case :os.type() do
       {:win32, _} ->

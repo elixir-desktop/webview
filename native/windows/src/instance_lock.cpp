@@ -216,6 +216,7 @@ void InstanceLock::accept_loop() {
       break;
     }
     handle_client(pipe);
+    FlushFileBuffers(pipe);
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
   }

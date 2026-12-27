@@ -69,4 +69,24 @@ defmodule DesktopWebview.E2E.RpcTest do
     refute out =~ "listening "
     assert out =~ "mutually exclusive"
   end
+
+  test "handles back-to-back --edw-rpc calls cleanly" do
+    {launcher, ctx} = BeamFixture.start_single_instance_host!("rpc-burst")
+
+    for n <- 1..5 do
+      {out, status} =
+        Launcher.oneshot([
+          "--edw-rpc",
+          "#{n}+1",
+          "--edw-config=#{ctx.ini}",
+          "--edw-instance-id=#{ctx.id}"
+        ])
+
+      assert status == 0, "n=#{n} out=#{inspect(out)}"
+      expected = Integer.to_string(n + 1)
+      assert String.split(String.trim(out), "\n", trim: true) |> Enum.any?(&(&1 == expected))
+    end
+
+    BeamFixture.stop_host(launcher)
+  end
 end
