@@ -7,6 +7,8 @@
 #include <cctype>
 #include <cwchar>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 
@@ -41,8 +43,45 @@ inline std::string join_path(const std::string& a, const std::string& b) {
 }
 
 inline bool file_exists(const std::string& path) {
-  DWORD attrs = GetFileAttributesA(path.c_str());
+  DWORD attrs = GetFileAttributesW(utf8_to_wide(path).c_str());
   return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+inline std::string current_exe_path_utf8() {
+  DWORD cap = MAX_PATH;
+  while (cap <= 32768) {
+    std::wstring buf(cap, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, buf.data(), cap);
+    if (n == 0) return {};
+    if (n < cap) {
+      buf.resize(n);
+      return wide_to_utf8(buf.c_str());
+    }
+    cap *= 2;
+  }
+  return {};
+}
+
+inline std::string create_temp_cmd_file(const std::string& content) {
+  wchar_t tmp_dir[MAX_PATH];
+  DWORD n = GetTempPathW(MAX_PATH, tmp_dir);
+  if (n == 0 || n >= MAX_PATH) return {};
+  wchar_t tmp_file[MAX_PATH];
+  if (!GetTempFileNameW(tmp_dir, L"edw", 0, tmp_file)) return {};
+  std::wstring wcmd = std::wstring(tmp_file) + L".cmd";
+  DeleteFileW(tmp_file);
+  std::ofstream out(std::filesystem::path(wcmd), std::ios::binary);
+  if (!out) {
+    DeleteFileW(wcmd.c_str());
+    return {};
+  }
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  out.close();
+  if (!out) {
+    DeleteFileW(wcmd.c_str());
+    return {};
+  }
+  return wide_to_utf8(wcmd.c_str());
 }
 
 inline bool is_absolute_path(const std::string& p) {

@@ -15,7 +15,7 @@ namespace beamcli {
 namespace {
 
 std::string read_trimmed(const std::string& path) {
-  std::ifstream in(path);
+  std::ifstream in(std::filesystem::path(utf8_to_wide(path)));
   if (!in) return {};
   std::ostringstream ss;
   ss << in.rdbuf();
@@ -42,13 +42,13 @@ std::string resolved_working_dir(const HostConfig& cfg) {
 
 std::vector<std::string> list_dir(const std::string& dir) {
   std::vector<std::string> names;
-  WIN32_FIND_DATAA fd{};
-  HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW(utf8_to_wide(dir + "\\*").c_str(), &fd);
   if (h == INVALID_HANDLE_VALUE) return names;
   do {
-    if (fd.cFileName[0] == '.') continue;
-    names.emplace_back(fd.cFileName);
-  } while (FindNextFileA(h, &fd));
+    if (fd.cFileName[0] == L'.') continue;
+    names.emplace_back(wide_to_utf8(fd.cFileName));
+  } while (FindNextFileW(h, &fd));
   FindClose(h);
   std::sort(names.begin(), names.end());
   return names;
@@ -145,7 +145,7 @@ std::optional<std::string> vm_args_path(const std::string& beam_dir) {
 
 VmArgs parse_vm_args(const std::string& path) {
   VmArgs out;
-  std::ifstream in(path);
+  std::ifstream in(std::filesystem::path(utf8_to_wide(path)));
   if (!in) return out;
   std::string line;
   while (std::getline(in, line)) {
@@ -182,9 +182,9 @@ std::optional<std::string> find_erl_call(const std::string& beam_dir) {
     auto p = join_path(join_path(join_path(lib, *ei), "bin"), "erl_call.exe");
     if (file_exists(p)) return p;
   }
-  char buf[MAX_PATH];
-  if (SearchPathA(nullptr, "erl_call.exe", nullptr, MAX_PATH, buf, nullptr)) return std::string(buf);
-  if (SearchPathA(nullptr, "erl_call", nullptr, MAX_PATH, buf, nullptr)) return std::string(buf);
+  wchar_t buf[MAX_PATH];
+  if (SearchPathW(nullptr, L"erl_call.exe", nullptr, MAX_PATH, buf, nullptr)) return wide_to_utf8(buf);
+  if (SearchPathW(nullptr, L"erl_call", nullptr, MAX_PATH, buf, nullptr)) return wide_to_utf8(buf);
   return std::nullopt;
 }
 
@@ -321,32 +321,23 @@ int run_recover(const HostConfig& cfg) {
     return 1;
   }
   auto expr = eval_file_expr(*script_path);
-  char tmp_dir[MAX_PATH];
-  char tmp_file[MAX_PATH];
-  if (!GetTempPathA(MAX_PATH, tmp_dir) || !GetTempFileNameA(tmp_dir, "edw", 0, tmp_file)) {
-    fprintf(stderr, "edw: failed to create recovery cmd file\n");
-    return 1;
+  std::ostringstream bat;
+  bat << "@echo off\r\nchcp 65001 >nul\r\n";
+  if (is_batch(bin)) {
+    bat << "call \"" << bin << "\" eval \"" << expr << "\"\r\n";
+  } else {
+    bat << '"' << bin << "\" eval \"" << expr << "\"\r\n";
   }
-  std::string cmd_path = std::string(tmp_file) + ".cmd";
-  DeleteFileA(tmp_file);
-  {
-    std::ofstream out(cmd_path, std::ios::binary);
-    if (!out) {
-      fprintf(stderr, "edw: failed to write recovery cmd file\n");
-      return 1;
-    }
-    out << "@echo off\r\n";
-    if (is_batch(bin)) {
-      out << "call \"" << bin << "\" eval \"" << expr << "\"\r\n";
-    } else {
-      out << '"' << bin << "\" eval \"" << expr << "\"\r\n";
-    }
+  std::string cmd_path = create_temp_cmd_file(bat.str());
+  if (cmd_path.empty()) {
+    fprintf(stderr, "edw: failed to write recovery cmd file\n");
+    return 1;
   }
   // Same shape as packaged start: cmd.exe /c "script" with exactly two quotes.
   std::string cmdline = "cmd.exe /c \"" + cmd_path + "\"";
   fprintf(stderr, "edw: recovery eval: %s\n", cmdline.c_str());
   int code = spawn_cmd(cmdline, resolved_working_dir(cfg), cfg.extra_env, nullptr, true);
-  DeleteFileA(cmd_path.c_str());
+  DeleteFileW(utf8_to_wide(cmd_path).c_str());
   return code;
 }
 

@@ -543,15 +543,15 @@ void HostController::spawn_beam(const wchar_t* splash_status) {
   std::string app_name = config_.beam_app.value_or("");
   if (app_name.empty()) {
     std::string bin = join_path(beam_dir, "bin");
-    WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA((bin + "\\*").c_str(), &fd);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(utf8_to_wide(bin + "\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
       std::string first_any;
       std::string first_bat;
       do {
-        if (fd.cFileName[0] == '.') continue;
+        if (fd.cFileName[0] == L'.') continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        std::string name = fd.cFileName;
+        std::string name = wide_to_utf8(fd.cFileName);
         if (first_any.empty()) first_any = name;
         auto lower = name;
         for (auto& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -559,7 +559,7 @@ void HostController::spawn_beam(const wchar_t* splash_status) {
             (lower.substr(lower.size() - 4) == ".bat" || lower.substr(lower.size() - 4) == ".cmd")) {
           first_bat = name;
         }
-      } while (FindNextFileA(h, &fd));
+      } while (FindNextFileW(h, &fd));
       FindClose(h);
       app_name = !first_bat.empty() ? first_bat : first_any;
     }
@@ -598,25 +598,16 @@ void HostController::spawn_beam(const wchar_t* splash_status) {
     // quoted argument (start, or a ddrive:// query containing &) makes cmd
     // strip the first and last quote and the batch path is no longer a command.
     // Recovery already avoids that by launching one temp .cmd. Do the same here.
-    char tmp_dir[MAX_PATH];
-    char tmp_file[MAX_PATH];
-    if (!GetTempPathA(MAX_PATH, tmp_dir) || !GetTempFileNameA(tmp_dir, "edw", 0, tmp_file)) {
-      fprintf(stderr, "edw: failed to create beam cmd file\n");
+    std::ostringstream bat;
+    // Forwarded URLs go through the environment, not this file. A % in the
+    // file would be expanded by cmd, and the file would keep the link on disk.
+    bat << "@echo off\r\nchcp 65001 >nul\r\ncall " << quote_cmd_arg(script);
+    for (auto& a : config_.beam_args) bat << ' ' << quote_cmd_arg(a);
+    bat << "\r\n";
+    std::string cmd_path = create_temp_cmd_file(bat.str());
+    if (cmd_path.empty()) {
+      fprintf(stderr, "edw: failed to write beam cmd file\n");
       return;
-    }
-    std::string cmd_path = std::string(tmp_file) + ".cmd";
-    DeleteFileA(tmp_file);
-    {
-      std::ofstream out(cmd_path, std::ios::binary);
-      if (!out) {
-        fprintf(stderr, "edw: failed to write beam cmd file\n");
-        return;
-      }
-      // Forwarded URLs go through the environment, not this file. A % in the
-      // file would be expanded by cmd, and the file would keep the link on disk.
-      out << "@echo off\r\ncall " << quote_cmd_arg(script);
-      for (auto& a : config_.beam_args) out << ' ' << quote_cmd_arg(a);
-      out << "\r\n";
     }
     cmd << "cmd.exe /c \"" << cmd_path << "\"";
   } else {
