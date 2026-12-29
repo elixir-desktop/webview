@@ -225,6 +225,7 @@ defmodule DesktopWebview.E2E.RestartTest do
     elapsed = System.monotonic_time(:millisecond) - t0
     assert elapsed < 3_000, "expected restart under 3000ms (no 5s backoff), got #{elapsed}ms"
     refute File.exists?(Path.join(root, "recovered"))
+    assert_no_linux_zombies!(launcher)
     assert host_alive?(launcher)
   end
 
@@ -273,6 +274,7 @@ defmodule DesktopWebview.E2E.RestartTest do
 
     elapsed = System.monotonic_time(:millisecond) - t0
     assert elapsed < 2_500, "expected respawn well before grace_ms/backoff, got #{elapsed}ms"
+    assert_no_linux_zombies!(launcher)
     assert host_alive?(launcher)
   end
 
@@ -358,6 +360,7 @@ defmodule DesktopWebview.E2E.RestartTest do
     assert elapsed < 3_000, "expected restart under 3000ms, got #{elapsed}ms"
     Process.sleep(400)
     assert BeamFixture.count_lines(Path.join(root, "starts.log")) == before + 1
+    assert_no_linux_zombies!(launcher)
     assert host_alive?(launcher)
   end
 
@@ -384,7 +387,6 @@ defmodule DesktopWebview.E2E.RestartTest do
       end)
 
       assert BeamFixture.wait_until(fn -> File.exists?(Path.join(root, "leader_exit_used")) end)
-      t0 = System.monotonic_time(:millisecond)
 
       # A halting BEAM shows `Z` in /proc while its other threads still run, so
       # waitpid cannot reap it yet. The host must keep watching it instead of
@@ -394,15 +396,75 @@ defmodule DesktopWebview.E2E.RestartTest do
                8_000
              )
 
-      elapsed = System.monotonic_time(:millisecond) - t0
-      # Let the old child's last thread exit (2.5s after it started).
-      Process.sleep(2_500)
+      exited_before_respawn? = File.exists?(Path.join(root, "leader_exited"))
 
-      assert BeamFixture.zombie_children(launcher.os_pid) == [],
-             "host leaked a zombie BEAM child"
+      assert BeamFixture.wait_until(
+               fn -> File.exists?(Path.join(root, "leader_exited")) end,
+               5_000
+             )
 
-      assert elapsed >= 2_000,
-             "host respawned after #{elapsed}ms while the old BEAM was still running"
+      Process.sleep(200)
+
+      assert_no_linux_zombies!(launcher)
+
+      assert exited_before_respawn?,
+             "host respawned while the old BEAM worker thread was still running"
+
+      assert BeamFixture.count_lines(Path.join(root, "starts.log")) == 2
+      assert host_alive?(launcher)
+    end
+
+    test "system.restart with leader-exits-first BEAM within grace_ms reaps without zombie" do
+      root = BeamFixture.tmp_dir("edw-system-restart-leader-zombie")
+
+      fx =
+        BeamFixture.write_restart_fixture!(root,
+          stay_up: true,
+          lifetime_ini: """
+          restart_backoff_ms = 5000
+          """
+        )
+
+      if BeamFixture.write_leader_exit_helper!(root, 2_500) != :ok do
+        flunk("cc is required to build the leader-exit helper")
+      end
+
+      {:ok, launcher} =
+        Launcher.start(
+          no_beam: false,
+          test_rpc: false,
+          extra_args: ["--edw-config=#{fx.ini}"]
+        )
+
+      on_exit(fn ->
+        stop_host(launcher)
+        kill_fixture_children(root)
+        File.rm_rf(root)
+      end)
+
+      assert BeamFixture.wait_until(fn -> File.exists?(Path.join(root, "leader_exit_used")) end)
+      BeamFixture.attach_transport!(launcher.listen_port)
+
+      assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 4_000})
+
+      assert BeamFixture.wait_until(
+               fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) >= 2 end,
+               8_000
+             )
+
+      exited_before_respawn? = File.exists?(Path.join(root, "leader_exited"))
+
+      assert BeamFixture.wait_until(
+               fn -> File.exists?(Path.join(root, "leader_exited")) end,
+               5_000
+             )
+
+      Process.sleep(200)
+
+      assert_no_linux_zombies!(launcher)
+
+      assert exited_before_respawn?,
+             "host respawned while the old BEAM worker thread was still running"
 
       assert BeamFixture.count_lines(Path.join(root, "starts.log")) == 2
       assert host_alive?(launcher)
@@ -452,6 +514,13 @@ defmodule DesktopWebview.E2E.RestartTest do
              BeamFixture.count_lines(Path.join(root, "starts.log")) >= 1
            end),
            "expected beam start from non-ASCII dir; starts=#{inspect(File.read(Path.join(root, "starts.log")))}"
+  end
+
+  defp assert_no_linux_zombies!(%{os_pid: os_pid}) when is_integer(os_pid) do
+    if match?({:unix, :linux}, :os.type()) do
+      assert BeamFixture.zombie_children(os_pid) == [],
+             "host leaked a zombie BEAM child"
+    end
   end
 
   defp host_alive?(%{os_pid: os_pid}) when is_integer(os_pid) do

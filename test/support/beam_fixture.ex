@@ -212,12 +212,31 @@ defmodule DesktopWebview.BeamFixture do
 
   @leader_exit_c """
   #include <pthread.h>
+  #include <stdio.h>
   #include <stdlib.h>
+  #include <time.h>
   #include <unistd.h>
-  static void* linger(void* arg) { usleep(atoi(arg) * 1000); _exit(1); return 0; }
+  struct linger_args {
+    int ms;
+    const char* marker;
+  };
+  static void* linger(void* raw) {
+    struct linger_args* args = (struct linger_args*)raw;
+    struct timespec ts = {args->ms / 1000, (args->ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) == -1) {}
+    if (args->marker) {
+      FILE* f = fopen(args->marker, "w");
+      if (f) fclose(f);
+    }
+    _exit(1);
+    return 0;
+  }
   int main(int argc, char** argv) {
+    static struct linger_args args;
+    args.ms = argc > 1 ? atoi(argv[1]) : 2500;
+    args.marker = argc > 2 ? argv[2] : NULL;
     pthread_t t;
-    pthread_create(&t, 0, linger, argc > 1 ? argv[1] : "2500");
+    pthread_create(&t, 0, linger, &args);
     pthread_exit(0);
   }
   """
@@ -225,9 +244,9 @@ defmodule DesktopWebview.BeamFixture do
   @doc """
   Compiles a helper whose main thread exits while a worker thread keeps the
   process alive for `linger_ms`. Like a halting BEAM, `/proc/<pid>/stat` then
-  shows `Z` although `waitpid` cannot reap the child yet. The next `start` of a
-  restart fixture execs it once. Returns `:ok`, or `{:error, reason}` when no C
-  compiler is available.
+  shows `Z` although `waitpid` cannot reap the child yet. Right before `_exit`,
+  it creates `<root>/leader_exited`. The next `start` of a restart fixture execs
+  it once. Returns `:ok`, or `{:error, reason}` when no C compiler is available.
   """
   def write_leader_exit_helper!(root, linger_ms \\ 2500) do
     with cc when is_binary(cc) <- System.find_executable("cc") do
@@ -236,7 +255,7 @@ defmodule DesktopWebview.BeamFixture do
       File.write!(src, @leader_exit_c)
       {_, 0} = System.cmd(cc, ["-pthread", "-o", bin, src], stderr_to_stdout: true)
       wrapper = Path.join(root, "leader_exit")
-      File.write!(wrapper, "#!/bin/sh\nexec \"#{bin}\" #{linger_ms}\n")
+      File.write!(wrapper, "#!/bin/sh\nexec \"#{bin}\" #{linger_ms} \"#{root}/leader_exited\"\n")
       File.chmod!(wrapper, 0o755)
       :ok
     else

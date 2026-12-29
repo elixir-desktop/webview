@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <clocale>
 #include <csignal>
 #include <cstdio>
@@ -290,7 +291,7 @@ void HostController::terminate_beam_tree(bool force) {
     }
     int status = 0;
     if (force) {
-      waitpid(beam_pid_, &status, 0);
+      while (waitpid(beam_pid_, &status, 0) < 0 && errno == EINTR) {}
     } else {
       waitpid(beam_pid_, &status, WNOHANG);
     }

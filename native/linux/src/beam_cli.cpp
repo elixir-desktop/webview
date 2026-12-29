@@ -4,6 +4,7 @@
 
 #include <glib.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -149,7 +150,7 @@ int spawn_argv(const std::vector<std::string>& argv, const std::string& wd,
     close(stdin_fd);
   }
   int status = 0;
-  waitpid(pid, &status, 0);
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   g_spawn_close_pid(pid);
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   return 1;
