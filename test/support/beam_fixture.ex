@@ -210,6 +210,78 @@ defmodule DesktopWebview.BeamFixture do
     %{root: root, ini: ini, recovery: recovery, script: script}
   end
 
+  @leader_exit_c """
+  #include <errno.h>
+  #include <pthread.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <time.h>
+  #include <unistd.h>
+  struct linger_args {
+    int ms;
+    const char* marker;
+  };
+  static void* linger(void* raw) {
+    struct linger_args* args = (struct linger_args*)raw;
+    struct timespec ts = {args->ms / 1000, (args->ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+    if (args->marker) {
+      FILE* f = fopen(args->marker, "w");
+      if (f) fclose(f);
+    }
+    _exit(1);
+    return 0;
+  }
+  int main(int argc, char** argv) {
+    static struct linger_args args;
+    args.ms = argc > 1 ? atoi(argv[1]) : 2500;
+    args.marker = argc > 2 ? argv[2] : NULL;
+    pthread_t t;
+    pthread_create(&t, 0, linger, &args);
+    pthread_exit(0);
+  }
+  """
+
+  @doc """
+  Compiles a helper whose main thread exits while a worker thread keeps the
+  process alive for `linger_ms`. Like a halting BEAM, `/proc/<pid>/stat` then
+  shows `Z` although `waitpid` cannot reap the child yet. Right before `_exit`,
+  it creates `<root>/leader_exited`. The next `start` of a restart fixture execs
+  it once. Returns `:ok`, or `{:error, reason}` when no C compiler is available.
+  """
+  def write_leader_exit_helper!(root, linger_ms \\ 2500)
+      when is_integer(linger_ms) and linger_ms >= 0 do
+    with cc when is_binary(cc) <- System.find_executable("cc") do
+      src = Path.join(root, "leader_exit.c")
+      bin = Path.join(root, "leader_exit.bin")
+      File.write!(src, @leader_exit_c)
+      {_, 0} = System.cmd(cc, ["-pthread", "-o", bin, src], stderr_to_stdout: true)
+      wrapper = Path.join(root, "leader_exit")
+
+      File.write!(
+        wrapper,
+        "#!/bin/sh\nDIR=\"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"\nexec \"$DIR/leader_exit.bin\" #{linger_ms} \"$DIR/leader_exited\"\n"
+      )
+
+      File.chmod!(wrapper, 0o755)
+      :ok
+    else
+      nil -> {:error, :no_cc}
+    end
+  end
+
+  @doc "Direct children of `parent_pid` in zombie state (Linux `/proc`)."
+  def zombie_children(parent_pid) when is_integer(parent_pid) do
+    parent_pid
+    |> direct_children()
+    |> Enum.filter(fn pid ->
+      case File.read("/proc/#{pid}/stat") do
+        {:ok, stat} -> stat |> String.split(") ") |> List.last() |> String.starts_with?("Z")
+        _ -> false
+      end
+    end)
+  end
+
   def direct_children(parent_pid) when is_integer(parent_pid) do
     case :os.type() do
       {:win32, _} ->
@@ -306,6 +378,10 @@ defmodule DesktopWebview.BeamFixture do
     case "$CMD" in
       start)
         echo start >> "$ROOT/starts.log"
+        if [ -x "$ROOT/leader_exit" ] && [ ! -f "$ROOT/leader_exit_used" ]; then
+          touch "$ROOT/leader_exit_used"
+          exec "$ROOT/leader_exit"
+        fi
         if [ -f "$ROOT/always_fail" ]; then
           exit 1
         fi

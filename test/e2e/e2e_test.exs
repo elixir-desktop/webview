@@ -16,19 +16,15 @@ defmodule DesktopWebview.E2ETest do
     {:ok, launcher} = Launcher.start(test_rpc: true, lifetime: :reconnect)
 
     on_exit(fn ->
-      # Best-effort kill of host process
-      if is_port(launcher.port) and Port.info(launcher.port) do
-        try do
-          Port.close(launcher.port)
-        rescue
-          ArgumentError -> :ok
-        end
-      end
+      # Best-effort kill of host process (and its WebView2 child tree on Windows)
+      Launcher.stop(launcher)
 
-      # Also kill by name in case port already closed
+      # Also kill by name in case any stray host remains
       case :os.type() do
         {:win32, _} ->
-          System.cmd("taskkill", ["/F", "/IM", "DesktopWebView.exe"], stderr_to_stdout: true)
+          System.cmd("taskkill", ["/F", "/T", "/IM", "DesktopWebView.exe"],
+            stderr_to_stdout: true
+          )
 
         _ ->
           System.cmd("pkill", ["-f", "DesktopWebView --edw-no-beam"], stderr_to_stdout: true)
@@ -600,18 +596,22 @@ defmodule DesktopWebview.E2ETest do
     end
   end
 
-  defp wait_for_file_input(webview_id, attempts \\ 30)
+  defp wait_for_file_input(webview_id, attempts \\ 50)
 
   defp wait_for_file_input(_webview_id, 0), do: :error
 
   defp wait_for_file_input(webview_id, attempts) do
     ready? =
-      case Transport.call("test.webview.eval", %{
-             "webview_id" => webview_id,
-             "script" =>
-               "document.readyState === \"complete\" && " <>
-                 "document.querySelector(\"#single-file\") !== null"
-           }) do
+      case Transport.call(
+             "test.webview.eval",
+             %{
+               "webview_id" => webview_id,
+               "script" =>
+                 "document.readyState === \"complete\" && " <>
+                   "document.querySelector(\"#single-file\") !== null"
+             },
+             15_000
+           ) do
         {:ok, true} -> true
         _ -> false
       end
