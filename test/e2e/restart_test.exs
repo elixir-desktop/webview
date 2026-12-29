@@ -361,6 +361,54 @@ defmodule DesktopWebview.E2E.RestartTest do
     assert host_alive?(launcher)
   end
 
+  if match?({:unix, :linux}, :os.type()) do
+    test "BEAM whose main thread exits first is reaped, not leaked as a zombie" do
+      root = BeamFixture.tmp_dir("edw-leader-zombie")
+      fx = BeamFixture.write_restart_fixture!(root, stay_up: true)
+
+      if BeamFixture.write_leader_exit_helper!(root, 2_500) != :ok do
+        flunk("cc is required to build the leader-exit helper")
+      end
+
+      {:ok, launcher} =
+        Launcher.start(
+          no_beam: false,
+          test_rpc: false,
+          extra_args: ["--edw-config=#{fx.ini}"]
+        )
+
+      on_exit(fn ->
+        stop_host(launcher)
+        kill_fixture_children(root)
+        File.rm_rf(root)
+      end)
+
+      assert BeamFixture.wait_until(fn -> File.exists?(Path.join(root, "leader_exit_used")) end)
+      t0 = System.monotonic_time(:millisecond)
+
+      # A halting BEAM shows `Z` in /proc while its other threads still run, so
+      # waitpid cannot reap it yet. The host must keep watching it instead of
+      # spawning a replacement and dropping the child watch.
+      assert BeamFixture.wait_until(
+               fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) >= 2 end,
+               8_000
+             )
+
+      elapsed = System.monotonic_time(:millisecond) - t0
+      # Let the old child's last thread exit (2.5s after it started).
+      Process.sleep(2_500)
+
+      assert BeamFixture.zombie_children(launcher.os_pid) == [],
+             "host leaked a zombie BEAM child"
+
+      assert elapsed >= 2_000,
+             "host respawned after #{elapsed}ms while the old BEAM was still running"
+
+      assert BeamFixture.count_lines(Path.join(root, "starts.log")) == 2
+      assert host_alive?(launcher)
+    end
+  end
+
   test "launches beam and runs recovery from a non-ASCII directory" do
     root = BeamFixture.tmp_dir("edw-unicode-joão")
     on_exit(fn -> File.rm_rf(root) end)

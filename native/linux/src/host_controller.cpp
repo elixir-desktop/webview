@@ -452,21 +452,16 @@ void HostController::spawn_beam(bool pass_launch_args) {
 
 bool HostController::beam_child_alive() const {
   if (beam_pid_ <= 0) return false;
-  if (kill(beam_pid_, 0) != 0) return false;
-  // Zombies still satisfy kill(pid, 0). Treat them as dead so liveness and
-  // activate respawn can reclaim after an unreaped exit.
-  char path[64];
-  std::snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(beam_pid_));
-  FILE* f = std::fopen(path, "r");
-  if (!f) return false;
-  char buf[512];
-  size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-  std::fclose(f);
-  if (n == 0) return false;
-  buf[n] = '\0';
-  char* rparen = std::strrchr(buf, ')');
-  if (!rparen || rparen[1] == '\0' || rparen[2] == '\0') return false;
-  return rparen[2] != 'Z';
+  // Ask the kernel whether the child can be reaped, without reaping it
+  // (WNOWAIT keeps it for the GLib child watch / beam_did_exit). Do not use
+  // the /proc state: a halting BEAM shows `Z` there as soon as its main
+  // thread exits, while other threads still run and waitpid cannot reap it.
+  // Treating that as dead dropped the child watch and leaked a zombie.
+  siginfo_t info{};
+  if (waitid(P_PID, static_cast<id_t>(beam_pid_), &info, WEXITED | WNOHANG | WNOWAIT) != 0) {
+    return false;  // ECHILD: already reaped.
+  }
+  return info.si_pid == 0;
 }
 
 bool HostController::clean_exit_expected() const {
