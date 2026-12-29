@@ -211,6 +211,7 @@ defmodule DesktopWebview.BeamFixture do
   end
 
   @leader_exit_c """
+  #include <errno.h>
   #include <pthread.h>
   #include <stdio.h>
   #include <stdlib.h>
@@ -223,7 +224,7 @@ defmodule DesktopWebview.BeamFixture do
   static void* linger(void* raw) {
     struct linger_args* args = (struct linger_args*)raw;
     struct timespec ts = {args->ms / 1000, (args->ms % 1000) * 1000000L};
-    while (nanosleep(&ts, &ts) == -1) {}
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
     if (args->marker) {
       FILE* f = fopen(args->marker, "w");
       if (f) fclose(f);
@@ -248,14 +249,20 @@ defmodule DesktopWebview.BeamFixture do
   it creates `<root>/leader_exited`. The next `start` of a restart fixture execs
   it once. Returns `:ok`, or `{:error, reason}` when no C compiler is available.
   """
-  def write_leader_exit_helper!(root, linger_ms \\ 2500) do
+  def write_leader_exit_helper!(root, linger_ms \\ 2500)
+      when is_integer(linger_ms) and linger_ms >= 0 do
     with cc when is_binary(cc) <- System.find_executable("cc") do
       src = Path.join(root, "leader_exit.c")
       bin = Path.join(root, "leader_exit.bin")
       File.write!(src, @leader_exit_c)
       {_, 0} = System.cmd(cc, ["-pthread", "-o", bin, src], stderr_to_stdout: true)
       wrapper = Path.join(root, "leader_exit")
-      File.write!(wrapper, "#!/bin/sh\nexec \"#{bin}\" #{linger_ms} \"#{root}/leader_exited\"\n")
+
+      File.write!(
+        wrapper,
+        "#!/bin/sh\nDIR=\"$(CDPATH= cd -- \"$(dirname \"$0\")\" && pwd)\"\nexec \"$DIR/leader_exit.bin\" #{linger_ms} \"$DIR/leader_exited\"\n"
+      )
+
       File.chmod!(wrapper, 0o755)
       :ok
     else

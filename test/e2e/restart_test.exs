@@ -425,7 +425,7 @@ defmodule DesktopWebview.E2E.RestartTest do
           """
         )
 
-      if BeamFixture.write_leader_exit_helper!(root, 2_500) != :ok do
+      if BeamFixture.write_leader_exit_helper!(root, 3_500) != :ok do
         flunk("cc is required to build the leader-exit helper")
       end
 
@@ -442,10 +442,10 @@ defmodule DesktopWebview.E2E.RestartTest do
         File.rm_rf(root)
       end)
 
-      assert BeamFixture.wait_until(fn -> File.exists?(Path.join(root, "leader_exit_used")) end)
       BeamFixture.attach_transport!(launcher.listen_port)
+      assert BeamFixture.wait_until(fn -> File.exists?(Path.join(root, "leader_exit_used")) end)
 
-      assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 4_000})
+      assert {:ok, true} = DesktopWebview.Transport.call("system.restart", %{"grace_ms" => 5_000})
 
       assert BeamFixture.wait_until(
                fn -> BeamFixture.count_lines(Path.join(root, "starts.log")) >= 2 end,
